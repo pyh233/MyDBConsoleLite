@@ -1,0 +1,270 @@
+using System.Data;
+using System.Globalization;
+using System.Text;
+
+namespace MyDBConsoleLite;
+
+internal static class PageStyle
+{
+    internal static readonly Color Ink = Color.FromArgb(36, 48, 66);
+    internal static readonly Color Muted = Color.FromArgb(96, 112, 133);
+    internal static readonly Color Blue = Color.FromArgb(22, 101, 210);
+    internal static readonly Color Green = Color.FromArgb(10, 128, 76);
+    internal static readonly Color Red = Color.FromArgb(189, 53, 59);
+    internal static readonly Color Line = Color.FromArgb(222, 228, 237);
+    internal static readonly Color Light = Color.FromArgb(245, 248, 252);
+
+    internal static ToolStrip Bar(params ToolStripItem[] items) => new(items)
+    {
+        Dock = DockStyle.Top,
+        GripStyle = ToolStripGripStyle.Hidden,
+        BackColor = Color.White,
+        ForeColor = Ink,
+        Padding = new Padding(7, 5, 7, 5),
+        Renderer = new BarRenderer(),
+        TabStop = true
+    };
+
+    internal static ToolStripButton Button(string title, string tip, Color color) => new(title)
+    {
+        ForeColor = color,
+        DisplayStyle = ToolStripItemDisplayStyle.Text,
+        ToolTipText = tip,
+        Padding = new Padding(6, 2, 6, 2),
+        Margin = new Padding(1, 1, 1, 2)
+    };
+
+    internal static ToolStripComboBox Picker(int width, params string[] options)
+    {
+        var picker = new ToolStripComboBox
+        {
+            AutoSize = false,
+            Width = width,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            FlatStyle = FlatStyle.System
+        };
+        picker.Items.AddRange(options);
+        if (options.Length > 0) picker.SelectedIndex = 0;
+        return picker;
+    }
+
+    internal sealed class InfoLabel : ToolStripLabel
+    {
+        public override Size GetPreferredSize(Size constrainingSize)
+        {
+            Size size = base.GetPreferredSize(constrainingSize);
+            if (Owner == null) return size;
+            int available = Owner.Width - Owner.Padding.Horizontal - Margin.Horizontal - 4;
+            foreach (ToolStripItem item in Owner.Items)
+                if (item != this && item.Available) available -= item.Width + item.Margin.Horizontal;
+            return new Size(Math.Min(size.Width, Math.Max(42, available)), size.Height);
+        }
+    }
+
+    private sealed class BarRenderer : ToolStripProfessionalRenderer
+    {
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (e.Item is InfoLabel) e.TextFormat |= TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using var pen = new Pen(Line);
+            int y = e.ToolStrip.Dock == DockStyle.Bottom ? 0 : e.ToolStrip.Height - 1;
+            e.Graphics.DrawLine(pen, 0, y, e.ToolStrip.Width, y);
+        }
+
+        protected override void OnRenderButtonBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (e.Item is not ToolStripButton button) return;
+            if (!button.Checked && !button.Selected && !button.Pressed) return;
+            using var fill = new SolidBrush(button.Checked ? Blue : Color.FromArgb(228, 239, 255));
+            e.Graphics.FillRectangle(fill, new Rectangle(Point.Empty, button.Size));
+        }
+    }
+}
+
+internal static class GridTools
+{
+    private sealed class ResultGrid : DataGridView
+    {
+        internal int Offset;
+        internal ResultGrid() => DoubleBuffered = true;
+
+        protected override void OnRowPostPaint(DataGridViewRowPostPaintEventArgs e)
+        {
+            base.OnRowPostPaint(e);
+            if (!RowHeadersVisible) return;
+            var box = new Rectangle(e.RowBounds.Left, e.RowBounds.Top, RowHeadersWidth - 2, e.RowBounds.Height);
+            TextRenderer.DrawText(e.Graphics, (Offset + (long)e.RowIndex + 1).ToString(), Font, box,
+                PageStyle.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.RowIndex == -1 && e.ColumnIndex >= 0 && e.Graphics is { } graphics &&
+                Columns[e.ColumnIndex].Tag is string { Length: > 0 } type)
+            {
+                e.Paint(e.ClipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.Border);
+                var box = e.CellBounds;
+                box.Inflate(-LogicalToDeviceUnits(7), -LogicalToDeviceUnits(3));
+                box.Height /= 2;
+                var column = Columns[e.ColumnIndex];
+                var direction = column.HeaderCell.SortGlyphDirection;
+                string suffix = direction == SortOrder.None ? "" : direction == SortOrder.Ascending ? "  ↑" : "  ↓";
+                const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
+                                              TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
+                TextRenderer.DrawText(graphics, column.HeaderText + suffix, ColumnHeadersDefaultCellStyle.Font,
+                    box, PageStyle.Ink, flags);
+                box.Y += box.Height;
+                TextRenderer.DrawText(graphics, type, Font, box, PageStyle.Blue, flags);
+                e.Handled = true;
+                return;
+            }
+            base.OnCellPainting(e);
+        }
+    }
+
+    public static DataGridView Create()
+    {
+        var grid = new ResultGrid
+        {
+            Dock = DockStyle.Fill,
+            BindingContext = new BindingContext(),
+            ReadOnly = true,
+            AllowUserToAddRows = false,
+            AllowUserToDeleteRows = false,
+            AllowUserToResizeRows = false,
+            AllowUserToOrderColumns = true,
+            SelectionMode = DataGridViewSelectionMode.RowHeaderSelect,
+            ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText,
+            BorderStyle = BorderStyle.None,
+            BackgroundColor = Color.White,
+            GridColor = PageStyle.Line,
+            EnableHeadersVisualStyles = false,
+            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+            RowHeadersWidthSizeMode = DataGridViewRowHeadersWidthSizeMode.DisableResizing
+        };
+        grid.DefaultCellStyle = new DataGridViewCellStyle
+        {
+            ForeColor = PageStyle.Ink, BackColor = Color.White,
+            SelectionBackColor = Color.FromArgb(218, 234, 255), SelectionForeColor = PageStyle.Ink,
+            Padding = new Padding(5, 0, 5, 0), NullValue = "NULL"
+        };
+        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(250, 252, 254);
+        var bold = new Font(grid.Font, FontStyle.Bold);
+        grid.Disposed += (_, _) => bold.Dispose();
+        grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
+        {
+            Font = bold, BackColor = PageStyle.Light, ForeColor = PageStyle.Ink,
+            SelectionBackColor = PageStyle.Light, SelectionForeColor = PageStyle.Blue,
+            Padding = new Padding(5, 0, 5, 0), WrapMode = DataGridViewTriState.False
+        };
+        grid.RowHeadersDefaultCellStyle.BackColor = PageStyle.Light;
+        grid.RowHeadersDefaultCellStyle.SelectionBackColor = Color.FromArgb(224, 237, 255);
+        grid.RowHeadersDefaultCellStyle.ForeColor = Color.Transparent;
+        grid.RowHeadersDefaultCellStyle.SelectionForeColor = Color.Transparent;
+        grid.TopLeftHeaderCell.Value = "#";
+        grid.CellFormatting += (_, e) =>
+        {
+            if (e.Value is null or DBNull && e.CellStyle is { } style) style.ForeColor = PageStyle.Muted;
+        };
+        return grid;
+    }
+
+    public static void Bind(DataGridView grid, DataTable data) => Bind(grid, data, null, 0);
+
+    internal static void Bind(DataGridView grid, DataTable data, DataTable? fields, int offset)
+    {
+        var metadata = new Dictionary<string, (string Type, string Comment)>(StringComparer.Ordinal);
+        if (fields != null && fields.Columns.Count >= 3)
+            foreach (DataRow row in fields.Rows)
+                metadata[$"{row[0]}"] = ($"{row[1]}", $"{row[2]}");
+
+        grid.SuspendLayout();
+        try
+        {
+            grid.DataSource = null;
+            grid.Columns.Clear();
+            if (grid is ResultGrid result) result.Offset = offset;
+            grid.RowTemplate.Height = Math.Max(grid.Font.Height + 8, grid.LogicalToDeviceUnits(27));
+            grid.RowHeadersWidth = Math.Max(grid.LogicalToDeviceUnits(44),
+                TextRenderer.MeasureText($"{offset + (long)data.Rows.Count}", grid.Font).Width + 12);
+            grid.DataSource = data;
+            bool detailed = false;
+            foreach (DataGridViewColumn column in grid.Columns)
+            {
+                var field = data.Columns[column.DataPropertyName];
+                if (field is null) continue;
+                string type = field.ExtendedProperties["Type"] as string ?? "";
+                string comment = "";
+                if (metadata.TryGetValue(field.ColumnName, out var info))
+                {
+                    if (info.Type.Length > 0) type = info.Type;
+                    comment = info.Comment;
+                }
+                column.HeaderText = field.Caption;
+                column.HeaderCell.ToolTipText = string.Join(Environment.NewLine,
+                    new[] { field.Caption, type, comment }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                column.Tag = type;
+                detailed |= type.Length > 0;
+                if (IsNumber(type)) column.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+
+                int width = Math.Max(TextRenderer.MeasureText(field.Caption, grid.ColumnHeadersDefaultCellStyle.Font).Width,
+                    TextRenderer.MeasureText(type, grid.Font).Width) + grid.LogicalToDeviceUnits(30);
+                for (int i = 0; i < Math.Min(24, data.Rows.Count); i++)
+                {
+                    string sample = $"{data.Rows[i][field]}";
+                    if (sample.Length > 60) sample = sample[..60];
+                    width = Math.Max(width, TextRenderer.MeasureText(sample, grid.Font).Width + grid.LogicalToDeviceUnits(17));
+                }
+                column.Width = Math.Clamp(width, grid.LogicalToDeviceUnits(80), grid.LogicalToDeviceUnits(340));
+            }
+            grid.ColumnHeadersHeight = detailed
+                ? Math.Max(grid.LogicalToDeviceUnits(45), grid.Font.Height * 2 + 8)
+                : Math.Max(grid.LogicalToDeviceUnits(31), grid.Font.Height + 8);
+            grid.ClearSelection();
+        }
+        finally { grid.ResumeLayout(); }
+    }
+
+    private static bool IsNumber(string type) =>
+        type.Split('(', ' ', '[')[0].ToUpperInvariant() is
+            "INT" or "INT2" or "INT4" or "INT8" or "INT16" or "INT32" or "INT64" or "INTEGER" or
+            "BIGINT" or "TINYINT" or "SMALLINT" or "MEDIUMINT" or "FLOAT" or "FLOAT4" or "FLOAT8" or
+            "DECIMAL" or "REAL" or "MONEY" or "NUMERIC" or "DOUBLE" or "NUMBER" or "SERIAL" or "BIGSERIAL";
+
+    public static void ExportCsv(DataGridView grid)
+    {
+        if (grid.IsDisposed || grid.ColumnCount == 0) return;
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出当前表格", Filter = "CSV 文件 (*.csv)|*.csv", FileName = "查询结果.csv",
+            DefaultExt = "csv", AddExtension = true, OverwritePrompt = true
+        };
+        if (dialog.ShowDialog(grid) != DialogResult.OK || grid.IsDisposed) return;
+        try
+        {
+            var columns = grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Visible)
+                .OrderBy(c => c.DisplayIndex).ToArray();
+            using var writer = new StreamWriter(dialog.FileName, false, new UTF8Encoding(true));
+            writer.WriteLine(string.Join(",", columns.Select(c => Csv(c.HeaderText))));
+            foreach (DataGridViewRow row in grid.Rows)
+                if (row.Visible && !row.IsNewRow)
+                    writer.WriteLine(string.Join(",", columns.Select(c => Csv(row.Cells[c.Index].Value))));
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show(grid, error.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private static string Csv(object? value)
+    {
+        if (value is null or DBNull) return "";
+        string text = Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+        return "\"" + text.Replace("\"", "\"\"") + "\"";
+    }
+}

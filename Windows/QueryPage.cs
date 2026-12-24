@@ -1,0 +1,254 @@
+using System.ComponentModel;
+using System.Diagnostics;
+
+namespace MyDBConsoleLite;
+
+internal sealed class QueryPage : UserControl
+{
+    private static readonly int[] Limits = [500, 1000, 5000, 10000];
+    private readonly DbSession session;
+    private readonly string schema;
+    private readonly CodeEditor editor = new() { Dock = DockStyle.Fill, AccessibleName = "SQL 编辑器" };
+    private readonly ToolStripButton run = PageStyle.Button("▶  运行", "运行选中 SQL 或全文  Ctrl+Enter", PageStyle.Green);
+    private readonly ToolStripButton stop = PageStyle.Button("■  停止", "取消当前查询  Esc", PageStyle.Red);
+    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV", PageStyle.Blue);
+    private readonly ToolStripComboBox limit = PageStyle.Picker(100, Limits.Select(n => $"{n:N0} 行").ToArray());
+    private readonly ToolStripComboBox selector = PageStyle.Picker(110);
+    private readonly PageStyle.InfoLabel status = new() { ForeColor = PageStyle.Muted };
+    private readonly ToolStripLabel position = new() { ForeColor = PageStyle.Muted, Alignment = ToolStripItemAlignment.Right };
+    private readonly DataGridView grid = GridTools.Create();
+    private readonly TextBox message = new()
+    {
+        ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical,
+        Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Color.White
+    };
+    private readonly Panel note = new() { Dock = DockStyle.Fill, Padding = new Padding(14), BackColor = Color.White };
+    private List<DbResult> results = [];
+    private CancellationTokenSource? current;
+    private string duration = "";
+    private bool dirty;
+
+    internal bool IsRunning => current != null;
+    public event Action? DirtyChanged;
+    public event Action<string>? Executed;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public string Sql { get => editor.Text; set => editor.Text = value; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool Dirty
+    {
+        get => dirty;
+        set
+        {
+            if (dirty == value) return;
+            dirty = value;
+            DirtyChanged?.Invoke();
+        }
+    }
+
+    public DataGridView? CurrentGrid => grid.ColumnCount > 0 ? grid : null;
+
+    public QueryPage(DbSession session, string schema, string sql)
+    {
+        this.session = session;
+        this.schema = schema;
+        Dock = DockStyle.Fill;
+        BackColor = Color.White;
+        editor.Dialect = session.Profile.Kind;
+        editor.Text = sql;
+        editor.TextChanged += (_, _) => Dirty = true;
+        editor.SelectionChanged += (_, _) => ShowPosition();
+        editor.KeyDown += async (_, e) =>
+        {
+            if (editor.IsComposing || e.KeyData != (Keys.Control | Keys.Enter)) return;
+            e.SuppressKeyPress = true;
+            await RunAsync();
+        };
+        editor.Enter += (_, _) => ShowPosition();
+        string context = session.Profile.Name + (schema.Length == 0 ? "" : $"  /  {schema}");
+        if (session.Profile.ReadOnly) context += "  ·  只读";
+        var connection = new PageStyle.InfoLabel
+        {
+            Text = context, ToolTipText = context, ForeColor = PageStyle.Muted
+        };
+        limit.SelectedIndex = 1;
+        limit.Alignment = ToolStripItemAlignment.Right;
+        limit.ToolTipText = "每个结果集最多显示的记录数";
+        selector.ToolTipText = "切换查询结果集";
+        selector.SelectedIndexChanged += (_, _) => DisplayResult();
+        run.Click += async (_, _) => await RunAsync();
+        stop.Click += (_, _) => Stop();
+        stop.Enabled = false;
+        export.Click += (_, _) => GridTools.ExportCsv(grid);
+        export.Alignment = ToolStripItemAlignment.Right;
+
+        var bar = PageStyle.Bar(run, stop, new ToolStripSeparator(), limit, connection);
+        var resultsBar = PageStyle.Bar(selector, export, status);
+        resultsBar.BackColor = PageStyle.Light;
+        var split = new SplitContainer
+        {
+            Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(680, 500),
+            SplitterDistance = 215, SplitterWidth = 5, BackColor = PageStyle.Line,
+            TabStop = false
+        };
+        split.Panel1.BackColor = Color.White;
+        split.Panel1.Padding = new Padding(13, 11, 5, 5);
+        split.Panel1.Controls.Add(editor);
+        split.Panel2.BackColor = Color.White;
+        note.Controls.Add(message);
+        split.Panel2.Controls.AddRange([grid, note, resultsBar]);
+        Controls.AddRange([split, bar]);
+        bar.Items.Add(position);
+        ShowPosition();
+        ShowMessage("按 Ctrl+Enter 运行选中的 SQL。未选中内容时运行全文。", "就绪");
+        ActiveControl = editor;
+    }
+
+    private void ShowPosition()
+    {
+        int caret = editor.SelectionStart;
+        int line = editor.GetLineFromCharIndex(caret);
+        int column = caret - Math.Max(0, editor.GetFirstCharIndexFromLine(line)) + 1;
+        position.Text = $"行 {line + 1}，列 {column}";
+        run.Text = editor.SelectionLength > 0 ? "▶  运行选中" : "▶  运行";
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (editor.IsComposing) return base.ProcessCmdKey(ref msg, keyData);
+        if (keyData == (Keys.Control | Keys.Enter))
+        {
+            _ = RunAsync();
+            return true;
+        }
+        if (keyData == Keys.Escape && current != null)
+        {
+            Stop();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    public async Task RunAsync()
+    {
+        if (current != null || Disposing || IsDisposed) return;
+        string sql = editor.SelectionLength > 0 ? editor.SelectedText : Sql;
+        var check = CodeEditor.Inspect(sql, session.Profile.Kind);
+        if (!check.HasStatement)
+        {
+            SetStatus("没有可运行的 SQL", PageStyle.Muted);
+            return;
+        }
+        if (check.NeedsConfirmation)
+        {
+            if (session.Profile.ReadOnly)
+            {
+                ShowMessage("此连接为只读模式。请选中可识别的查询语句后再运行。", "只读连接，已取消执行", true);
+                return;
+            }
+            string preview = sql.Length <= 500 ? sql : sql[..500] + "…";
+            string prompt = $"连接  {session.Profile.Name}  /  {schema}\n\n" +
+                $"以下 SQL 可能更改数据、结构或连接设置。确认运行吗？\n\n{preview}";
+            if (MessageBox.Show(this, prompt, "确认执行 SQL", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes || IsDisposed) return;
+        }
+
+        using var source = new CancellationTokenSource();
+        current = source;
+        run.Enabled = limit.Enabled = false;
+        stop.Enabled = true;
+        ShowMessage("查询正在运行。按 Esc 可请求停止。", "正在运行…");
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            int max = Limits[limit.SelectedIndex];
+            var completed = await session.QueryAsync(schema, sql, max, source.Token);
+            if (IsDisposed || Disposing) return;
+            duration = $"{timer.Elapsed.TotalSeconds:0.000} 秒";
+            Executed?.Invoke(sql);
+            if (IsDisposed || Disposing) return;
+            if (completed.Count == 0)
+            {
+                ShowMessage("执行成功", duration);
+                return;
+            }
+            results = completed;
+            for (int i = 0; i < results.Count; i++) selector.Items.Add($"结果 {i + 1} / {results.Count}");
+            selector.Enabled = results.Count > 1;
+            selector.Visible = true;
+            selector.SelectedIndex = 0;
+        }
+        catch (Exception error)
+        {
+            if (IsDisposed || Disposing) return;
+            if (source.IsCancellationRequested || error is OperationCanceledException)
+                ShowMessage("查询已停止。已执行的修改可能仍然有效。", "已停止");
+            else
+                ShowMessage(error.Message, $"执行失败  ·  {timer.Elapsed.TotalSeconds:0.000} 秒", true);
+        }
+        finally
+        {
+            current = null;
+            if (!IsDisposed && !Disposing)
+            {
+                run.Enabled = limit.Enabled = true;
+                stop.Enabled = false;
+            }
+        }
+    }
+
+    public void Stop()
+    {
+        if (current is null || current.IsCancellationRequested) return;
+        stop.Enabled = false;
+        SetStatus("正在停止…", PageStyle.Muted);
+        _ = current.CancelAsync();
+    }
+
+    private void DisplayResult()
+    {
+        int i = selector.SelectedIndex;
+        if (i < 0 || i >= results.Count || IsDisposed || Disposing) return;
+        var result = results[i];
+        try
+        {
+            bool table = result.Data.Columns.Count > 0;
+            GridTools.Bind(grid, result.Data);
+            grid.Visible = export.Enabled = table;
+            note.Visible = !table;
+            message.Text = result.Message;
+            message.ForeColor = PageStyle.Ink;
+            SetStatus($"{result.Message}  ·  {duration}", result.Truncated ? Color.DarkOrange : PageStyle.Green);
+        }
+        catch (Exception error)
+        {
+            ShowMessage(error.Message, "无法显示查询结果", true);
+        }
+    }
+
+    private void ShowMessage(string text, string summary, bool error = false)
+    {
+        results = [];
+        selector.Items.Clear();
+        selector.Visible = false;
+        grid.DataSource = null;
+        grid.Columns.Clear();
+        grid.Visible = export.Enabled = false;
+        note.Visible = true;
+        message.Text = text.ReplaceLineEndings();
+        message.ForeColor = error ? PageStyle.Red : PageStyle.Muted;
+        SetStatus(summary, message.ForeColor);
+    }
+
+    private void SetStatus(string text, Color color)
+    {
+        status.ToolTipText = status.Text = text;
+        status.ForeColor = color;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _ = current?.CancelAsync();
+        base.Dispose(disposing);
+    }
+}

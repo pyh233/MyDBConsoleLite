@@ -5,7 +5,9 @@ mkdir -p .build/cache
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/cache"
 object=".build/Network.o"
 if [ "${1:-}" = test ]; then object=".build/Network-test.o"; fi
-clang -O2 -mmacosx-version-min=13.0 -I/opt/homebrew/opt/mysql/include/mysql -I/opt/anaconda3/include -c Native/Network.c -o "$object"
+clang -O2 -mmacosx-version-min=13.0 \
+  -I/opt/homebrew/opt/mysql/include/mysql -I/opt/homebrew/opt/mysql-client/include/mysql \
+  -I/opt/homebrew/opt/libpq/include -I/opt/anaconda3/include -c Native/Network.c -o "$object"
 flags=(-swift-version 5 -target arm64-apple-macos13.0 -module-cache-path .build/cache -import-objc-header Native/Network.h)
 if [ "${1:-}" = check ]; then swiftc "${flags[@]}" -typecheck Sources/*.swift; exit; fi
 if [ "${1:-}" = test ]; then

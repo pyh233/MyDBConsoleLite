@@ -13,3 +13,17 @@ queries.json
 *.db-*
 .env
 .env.*
+
+# Windows build and local IDE state
+/Windows/bin/
+/Windows/obj/
+.vs/
+*.user
+*.suo
+
+# Local Windows connections and queries
+workspace.json
+workspace.json.lock
+
+/Linux/bin/
+/Linux/obj/
