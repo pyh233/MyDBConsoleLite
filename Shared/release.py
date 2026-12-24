@@ -1,0 +1,117 @@
+"""Validate the exact cross-platform release set before publishing it."""
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree
+
+root = Path(__file__).resolve().parents[1]
+out = root / ".build/release"
+version = plistlib.loads((root / "macOS/Info.plist").read_bytes())["CFBundleShortVersionString"]
+tag = "v" + version
+base = "MyDBConsoleLite-" + version
+checksums = out / "SHA256SUMS.txt"
+
+
+def require(test, reason):
+    if not test:
+        raise SystemExit(reason)
+
+
+def digest(path):
+    with path.open("rb") as src:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def packages():
+    files = {f"{base}-macOS-arm64.dmg", f"{base}-Linux-x64.tar.gz"}
+    for arch in ("x86", "x64"):
+        windows = f"{base}-Windows-{arch}"
+        files.update({windows + ".zip", windows + "-Setup.exe"})
+    return files
+
+
+def verify_runtime(data, rid):
+    deps = json.loads(data)
+    require(deps["runtimeTarget"]["name"].endswith("/" + rid), "Wrong architecture: " + rid)
+    require("MyDBConsoleLite/" + version in deps["libraries"], "Stale publish directory: " + rid)
+
+
+def verify():
+    require(re.fullmatch(r"\d+\.\d+\.\d+", version), "Invalid version")
+    for platform in ("Linux", "Windows"):
+        project = ElementTree.parse(root / platform / "MyDBConsoleLite.csproj")
+        require(project.findtext("PropertyGroup/Version") == version, f"Version mismatch in {platform}")
+    if os.getenv("GITHUB_REF_TYPE") == "tag":
+        require(os.environ["GITHUB_REF_NAME"] == tag, "Tag must match all three application versions")
+    for name in sorted(packages()):
+        path = out / name
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size > 1024 * 1024, name)
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(path) as archive:
+                require(not archive.testzip(), name)
+                verify_runtime(archive.read("MyDBConsoleLite.deps.json"), "win-" + path.stem[-3:])
+                require({"MyDBConsoleLite.exe", "MySqlConnector.dll", "Npgsql.dll", "coreclr.dll",
+                         "e_sqlite3.dll", "licenses/THIRD-PARTY-NOTICES.txt"} <= set(archive.namelist()), name)
+        elif name.endswith(".tar.gz"):
+            with tarfile.open(path) as archive:
+                prefix = name[:-7] + "/"
+                require(all(m.isfile() and m.name.startswith(prefix) and ".." not in Path(m.name).parts
+                            for m in archive), name)
+                verify_runtime(archive.extractfile(prefix + "MyDBConsoleLite.deps.json").read(), "linux-x64")
+                for file in ("MyDBConsoleLite", "install.sh", "uninstall.sh", "libcoreclr.so", "libe_sqlite3.so",
+                             "MySqlConnector.dll", "Npgsql.dll", "licenses/THIRD-PARTY-NOTICES.txt"):
+                    archive.getmember(prefix + file)
+        elif name.endswith(".exe"):
+            with path.open("rb") as stream:
+                require(stream.read(2) == b"MZ", name)
+        else:
+            with path.open("rb") as stream:
+                stream.seek(-512, 2)
+                require(stream.read(4) == b"koly", name)
+    shutil.copyfile(root / "README.md", out / "README.md")
+    assets = {name: digest(out / name) for name in sorted(packages() | {"README.md"})}
+    manifest = "".join(f"{value}  {name}\n" for name, value in assets.items())
+    return assets, manifest
+
+
+def publish(assets):
+    def gh(*args):
+        return subprocess.check_output(["gh", *args], text=True).strip()
+
+    require(os.getenv("GITHUB_REF") == "refs/tags/" + tag, "Publishing requires a matching tag")
+    require(os.getenv("GITHUB_REPOSITORY") == "pyh233/MyDBConsoleLite", "Unexpected repository")
+    require(os.getenv("GITHUB_EVENT_NAME") == "push", "Only tag pushes can publish")
+    repo = "repos/pyh233/MyDBConsoleLite"
+    assets[checksums.name] = digest(checksums)
+    notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
+             f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
+    # Never replace an already published release. Keep failed uploads as drafts.
+    gh("release", "create", tag, "--verify-tag", "--draft", "--title", f"MyDBConsole Lite {version}",
+       "--notes", notes, "--generate-notes", *(str(out / name) for name in assets))
+    release = json.loads(gh("release", "view", tag, "--json", "isDraft,databaseId"))
+    require(release["isDraft"], "Expected an unpublished draft")
+    remote = json.loads(gh("api", f"{repo}/releases/{release['databaseId']}/assets"))
+    require({a["name"]: a["digest"] for a in remote} ==
+            {name: "sha256:" + value for name, value in assets.items()}, "Uploaded files differ from verified artifacts")
+    gh("release", "edit", tag, "--draft=false", "--latest")
+
+
+if __name__ == "__main__":
+    files, text = verify()
+    if sys.argv[1:] == ["--publish"]:
+        require(checksums.read_text() == text, "Artifacts changed since attestation")
+        publish(files)
+    else:
+        checksums.write_text(text, encoding="utf-8")
+        print(text, end="")

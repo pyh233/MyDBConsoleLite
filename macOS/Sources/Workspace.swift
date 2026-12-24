@@ -68,8 +68,8 @@ extension Console {
         guard let (s,n) = context() else { return }
         if s.profile.readOnly { warn("当前连接是只读模式。"); return }
         guard !n.isEmpty else { warn("请先选择数据库。"); return }
-        TableDesigner.present(s.profile.kind,schema:n) { [weak self] sql in
-            guard let self else { return }
+        TableDesigner.present(s, schema: n) { [weak self] sql in
+            guard let self, self.sessions[s.profile.id] === s else { return }
             let p = self.launch(s,n,sql:sql,title:"新建表")
             p.setNote("检查建表语句后，按 ⌘ Return 执行。")
         }

@@ -3,6 +3,9 @@ RequestExecutionLevel user
 ManifestDPIAware true
 AllowSkipFiles off
 SetCompressor /SOLID lzma
+!ifdef SIGN_UNINSTALLER
+  !uninstfinalize 'pwsh -NoProfile -File "Windows/sign.ps1" "%1"' = 0
+!endif
 
 !include MUI2.nsh
 !include WinVer.nsh

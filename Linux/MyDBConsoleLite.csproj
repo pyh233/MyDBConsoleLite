@@ -5,12 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Product>MyDBConsole Lite</Product>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <AvaloniaTelemetryEnabled>false</AvaloniaTelemetryEnabled>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Windows/Profile.cs;../Windows/Database.cs;../Windows/Catalog.cs" />
+    <Compile Include="../Shared/*.cs" />
     <AvaloniaResource Include="App.png" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.24" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />

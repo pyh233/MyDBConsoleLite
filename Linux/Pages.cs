@@ -1,6 +1,5 @@
 using System.Data;
 using System.Diagnostics;
-using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -9,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using AvaloniaEdit;
 
 namespace MyDBConsoleLite;
@@ -49,7 +49,7 @@ internal static class PageUi
 
     internal static Border Bar(TextBlock status, params Control[] controls)
     {
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Margin = new Thickness(0, 0, 6, 0) };
+        var actions = new WrapPanel { ItemSpacing = 5, LineSpacing = 4, Margin = new Thickness(0, 0, 6, 0) };
         foreach (var item in controls) actions.Children.Add(item);
         DockPanel.SetDock(actions, Dock.Left);
         return new Border
@@ -66,6 +66,17 @@ internal static class PageUi
         for (int i = 0; i < controls.Length; i++)
         {
             Grid.SetRow(controls[i], i);
+            grid.Children.Add(controls[i]);
+        }
+        return grid;
+    }
+
+    internal static Grid Columns(string widths, params Control[] controls)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions(widths), ColumnSpacing = 8 };
+        for (int i = 0; i < controls.Length; i++)
+        {
+            Grid.SetColumn(controls[i], i);
             grid.Children.Add(controls[i]);
         }
         return grid;
@@ -181,48 +192,56 @@ internal static class ResultsGrid
         return width;
     }
 
-    internal static async Task ExportAsync(Window owner, DataTable data)
+    internal static async Task ExportAsync(Window owner, DataTable data, DbKind kind, DbObject? table, DataTable? fields, string format)
     {
+        if (data.ExtendedProperties["Omitted"] is true)
+            throw new InvalidOperationException("当前结果中有省略的字段，请减少每页记录数后再导出。");
+        bool csv = format.StartsWith("CSV", StringComparison.Ordinal);
+        var extension = csv ? "csv" : format.ToLowerInvariant();
+        string fileName = (table?.Name ?? "查询结果").Replace('/', '_') + "." + extension;
         using var file = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
-            Title = "导出当前结果为 CSV", SuggestedFileName = "查询结果.csv",
-            DefaultExtension = "csv", ShowOverwritePrompt = true,
-            FileTypeChoices = [new FilePickerFileType("CSV 文件") { Patterns = ["*.csv"] }]
+            Title = $"导出当前结果为 {format}", SuggestedFileName = fileName,
+            DefaultExtension = extension, ShowOverwritePrompt = true,
+            FileTypeChoices = [new FilePickerFileType($"{format} 文件") { Patterns = ["*." + extension] }]
         });
         if (file == null) return;
         await using var stream = await file.OpenWriteAsync();
         if (stream.CanSeek) stream.SetLength(0);
-        await Task.Run(() => WriteCsv(stream, data));
+        await Task.Run(() =>
+        {
+            if (format == "JSON") Transfer.WriteJson(stream, data);
+            else if (format == "SQL") Transfer.WriteSql(stream, data, kind, table, fields);
+            else Transfer.WriteCsv(stream, data, spreadsheet: format == "CSV 表格");
+        });
     }
 
-    internal static void WriteCsv(Stream stream, DataTable data)
-    {
-        static string Cell(object? value) => value is null or DBNull ? "" : "\"" + $"{value}".Replace("\"", "\"\"") + "\"";
-        using var writer = new StreamWriter(stream, new UTF8Encoding(true), 16384, leaveOpen: true) { NewLine = "\r\n" };
-        writer.WriteLine(string.Join(",", data.Columns.Cast<DataColumn>().Select(c => Cell(c.Caption))));
-        foreach (DataRow row in data.Rows) writer.WriteLine(string.Join(",", row.ItemArray.Select(Cell)));
-    }
+    internal static void WriteCsv(Stream stream, DataTable data) => Transfer.WriteCsv(stream, data);
 }
 
 internal sealed class ResultsPane : ContentControl
 {
-    private readonly DataGrid grid = ResultsGrid.Create();
+    internal DataGrid Grid { get; } = ResultsGrid.Create();
+    private DbObject? target;
+    private DataTable? columns;
     private readonly SelectableTextBlock text = new() { Margin = new Thickness(16), TextWrapping = TextWrapping.Wrap };
     private readonly ScrollViewer note;
     private DataTable? displayed;
-    internal readonly Button Export = PageUi.Button("导出", "导出当前显示的记录为 CSV", PageUi.Blue);
+    internal readonly Button Export = PageUi.Button("导出", "仅导出当前结果集或当前页已显示的记录", PageUi.Blue);
+    internal readonly ComboBox Format = PageUi.Picker(118, "CSV 表格", "CSV 数据库", "JSON", "SQL");
     internal readonly TextBlock Status = PageUi.Label();
 
-    internal ResultsPane()
+    internal ResultsPane(DbKind kind)
     {
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
         VerticalContentAlignment = VerticalAlignment.Stretch;
         note = new ScrollViewer { Content = text };
-        Export.IsEnabled = false;
+        Export.IsEnabled = Format.IsEnabled = false;
+        ToolTip.SetTip(Format, "CSV 表格会处理可能被识别为公式的内容。CSV 数据库保留原值，适合再导入。\nSQL 导出为 INSERT 语句，自定义查询的目标表为 exported_data。");
         Export.Click += async (_, _) =>
         {
             if (displayed == null || TopLevel.GetTopLevel(this) is not Window owner) return;
-            try { await ResultsGrid.ExportAsync(owner, displayed); }
+            try { await ResultsGrid.ExportAsync(owner, displayed, kind, target, columns, (string)Format.SelectedItem!); }
             catch (Exception error) { await Dialogs.AlertAsync(owner, "导出失败", error.Message); }
         };
     }
@@ -237,21 +256,23 @@ internal sealed class ResultsPane : ContentControl
     internal void Message(string message, string summary, bool error = false)
     {
         displayed = null;
-        grid.ItemsSource = null;
-        grid.Columns.Clear();
-        Export.IsEnabled = false;
+        Grid.ItemsSource = null;
+        Grid.Columns.Clear();
+        Export.IsEnabled = Format.IsEnabled = false;
         text.Text = message;
         text.Foreground = error ? PageUi.Red : PageUi.Muted;
         Content = note;
         Summary(summary, text.Foreground);
     }
 
-    internal void Display(DataTable data, DataTable? fields = null, int offset = 0)
+    internal void Display(DataTable data, DataTable? fields = null, int offset = 0, DbObject? table = null)
     {
-        ResultsGrid.Bind(grid, data, fields, offset);
+        ResultsGrid.Bind(Grid, data, fields, offset);
         displayed = data;
-        Export.IsEnabled = data.Columns.Count > 0;
-        Content = grid;
+        target = table;
+        columns = fields;
+        Export.IsEnabled = Format.IsEnabled = data.Columns.Count > 0;
+        Content = Grid;
     }
 }
 
@@ -265,7 +286,8 @@ internal sealed class QueryPage : UserControl
     private readonly Button stop = PageUi.Button("停止", "取消查询  Esc", PageUi.Red);
     private readonly ComboBox limit = PageUi.Picker(110, Limits.Select(n => $"{n:N0} 行").ToArray());
     private readonly ComboBox selector = PageUi.Picker(124);
-    private readonly ResultsPane pane = new();
+    private readonly ResultsPane pane;
+    private readonly Button explain = PageUi.Button("执行计划", "查看 SELECT 或 WITH 的执行计划");
     private List<DbResult> results = [];
     private CancellationTokenSource? job;
     private string duration = "";
@@ -283,12 +305,15 @@ internal sealed class QueryPage : UserControl
         }
     }
     public event Action? DirtyChanged;
+    public event Action? Executed;
+    public event Action<string>? HistoryRequested;
     public bool IsRunning => job != null;
 
     public QueryPage(DbSession db, string schema, string sql)
     {
         this.db = db;
         this.schema = schema;
+        pane = new ResultsPane(db.Profile.Kind);
         editor = SqlEditor.Create(db.Profile.Kind);
         editor.Text = sql;
         editor.TextChanged += (_, _) => Dirty = true;
@@ -301,18 +326,23 @@ internal sealed class QueryPage : UserControl
         run.Click += async (_, _) => await RunAsync();
         stop.Click += (_, _) => Stop();
         stop.IsEnabled = false;
+        var format = PageUi.Button("格式化", "格式化选中的 SQL 或全文  Ctrl+Shift+F");
+        format.Click += (_, _) => FormatSql();
+        explain.Click += async (_, _) => await RunAsync(true);
+        var history = PageUi.Button("历史", "查看本次连接中当前库的执行历史");
+        history.Click += async (_, _) => await HistoryAsync();
         var context = PageUi.Label($"{db.Profile.Name}  /  {schema}" + (db.Profile.ReadOnly ? "  ·  只读" : ""));
         ToolTip.SetTip(context, context.Text);
         editor.MinHeight = 70;
         pane.MinHeight = 55;
         Content = PageUi.Rows("Auto,4*,5,Auto,5*",
-            PageUi.Bar(context, run, stop, limit), editor,
+            PageUi.Bar(context, run, stop, limit, format, explain, history), editor,
             new GridSplitter
             {
                 ResizeDirection = GridResizeDirection.Rows, Background = PageUi.Line,
                 HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch
             },
-            PageUi.Bar(pane.Status, selector, pane.Export), pane);
+            PageUi.Bar(pane.Status, selector, pane.Format, pane.Export), pane);
         Message("按 Ctrl+Enter 运行选中的 SQL。未选中内容时运行全文。", "就绪");
         AddHandler(InputElement.KeyDownEvent, async (_, e) =>
         {
@@ -320,6 +350,11 @@ internal sealed class QueryPage : UserControl
             {
                 e.Handled = true;
                 await RunAsync();
+            }
+            else if (e.Key == Key.F && e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift))
+            {
+                e.Handled = true;
+                FormatSql();
             }
             else if (e.Key == Key.Escape && IsRunning)
             {
@@ -329,16 +364,62 @@ internal sealed class QueryPage : UserControl
         }, RoutingStrategies.Tunnel);
     }
 
-    public async Task RunAsync()
+    private void FormatSql()
+    {
+        try
+        {
+            bool selection = editor.SelectionLength > 0;
+            int start = selection ? editor.SelectionStart : 0;
+            string before = selection ? editor.SelectedText : Sql;
+            var after = SqlTools.Format(before);
+            if (after == before) return;
+            editor.Document.Replace(start, before.Length, after);
+            if (selection) editor.Select(start, after.Length);
+        }
+        catch (Exception error) { pane.Summary(error.Message, PageUi.Red); }
+    }
+
+    private async Task HistoryAsync()
+    {
+        if (TopLevel.GetTopLevel(this) is not Window owner) return;
+        var all = db.History.Where(item => item.Schema == schema).ToArray();
+        if (all.Length == 0)
+        {
+            await Dialogs.AlertAsync(owner, "执行历史", "当前连接在此库中还没有成功执行的查询。");
+            return;
+        }
+        var dialog = new Window
+        {
+            Title = $"执行历史  ·  {schema}", WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Width = 700, Height = 490, MinWidth = 440, MinHeight = 300, ShowInTaskbar = false
+        };
+        var preview = SqlEditor.Create(db.Profile.Kind, true);
+        var list = new ListBox
+        {
+            ItemsSource = all.Select(h => $"{h.Time}    " + h.Sql[..Math.Min(h.Sql.Length, 120)]
+                .ReplaceLineEndings(" ")).ToArray()
+        };
+        list.SelectionChanged += (_, _) => preview.Text = list.SelectedIndex < 0 ? "" : all[list.SelectedIndex].Sql;
+        list.SelectedIndex = 0;
+        var open = PageUi.Button("打开查询", "在新标签页打开，不会自动运行", PageUi.Blue);
+        open.Click += (_, _) => { if (list.SelectedIndex >= 0) dialog.Close(all[list.SelectedIndex].Sql); };
+        var cancel = new Button { Content = "取消", IsCancel = true };
+        cancel.Click += (_, _) => dialog.Close();
+        dialog.Content = PageUi.Rows("*,*,Auto", list, preview, PageUi.Bar(PageUi.Label("仅保留本次连接的历史"), open, cancel));
+        if (await dialog.ShowDialog<string?>(owner) is { } sql) HistoryRequested?.Invoke(sql);
+    }
+
+    public async Task RunAsync(bool plan = false)
     {
         if (job != null) return;
         string sql = editor.SelectionLength > 0 ? editor.SelectedText : Sql;
         using var source = new CancellationTokenSource();
         job = source;
-        run.IsEnabled = limit.IsEnabled = false;
+        run.IsEnabled = limit.IsEnabled = explain.IsEnabled = false;
         var timer = Stopwatch.StartNew();
         try
         {
+            if (plan) sql = SqlTools.Explain(db.Profile.Kind, sql);
             var check = SqlEditor.Inspect(sql, db.Profile.Kind);
             if (!check.HasStatement) { pane.Summary("没有可运行的 SQL"); return; }
             if (check.NeedsConfirmation)
@@ -359,6 +440,7 @@ internal sealed class QueryPage : UserControl
             Message("正在执行查询。按 Esc 可请求停止。", "正在运行…");
             timer.Restart();
             results = await db.QueryAsync(schema, sql, Limits[limit.SelectedIndex], source.Token);
+            if (!plan) Executed?.Invoke();
             duration = $"{timer.Elapsed.TotalSeconds:0.000} 秒";
             if (results.Count == 0) { Message("执行成功", duration); return; }
             selector.ItemsSource = Enumerable.Range(1, results.Count).Select(i => $"结果 {i} / {results.Count}").ToArray();
@@ -375,7 +457,7 @@ internal sealed class QueryPage : UserControl
         finally
         {
             job = null;
-            run.IsEnabled = limit.IsEnabled = true;
+            run.IsEnabled = limit.IsEnabled = explain.IsEnabled = true;
             stop.IsEnabled = false;
         }
     }
@@ -429,7 +511,16 @@ internal sealed class TablePage : UserControl
     private readonly TextBlock pageNumber = PageUi.Label();
     private readonly TextBlock perPage = PageUi.Label("每页");
     private readonly ComboBox size = PageUi.Picker(84, "100", "250", "500", "1000");
-    private readonly ResultsPane pane = new();
+    private readonly ResultsPane pane;
+    private readonly Button design = PageUi.Button("设计表", "修改字段、表选项或注释，生成 SQL", PageUi.Blue);
+    private readonly Button add = PageUi.Button("新增", "新增记录", PageUi.Green);
+    private readonly Button edit = PageUi.Button("编辑", "编辑选定的记录，也可以双击");
+    private readonly Button duplicate = PageUi.Button("复制行", "复制选定记录，主键和自增列留空");
+    private readonly Button delete = PageUi.Button("删除", "删除选定记录", PageUi.Red);
+    private readonly Button import = PageUi.Button("导入 CSV", "以首行字段名匹配，插入新记录");
+    private readonly TextBox filter = new() { Watermark = "WHERE 条件，按回车筛选", MaxLength = 8192 };
+    private readonly Grid operations;
+    private string applied = "";
     private readonly TextEditor ddl;
     private readonly DbSession db;
     private readonly DbObject obj;
@@ -440,18 +531,59 @@ internal sealed class TablePage : UserControl
     private int PageSize => int.Parse((string)size.SelectedItem!);
     private CancellationTokenSource? job;
     public bool IsRunning => job != null;
+    public bool IsWriting { get; private set; }
+    public event Action? DesignRequested;
 
     public TablePage(DbSession db, DbObject obj)
     {
         this.db = db;
         this.obj = obj;
+        pane = new ResultsPane(db.Profile.Kind);
         ddl = SqlEditor.Create(db.Profile.Kind, true);
         string name = $"{obj.Schema}.{obj.Name}";
         var context = PageUi.Label(name);
         ToolTip.SetTip(context, name + (obj.Comment.Length == 0 ? "" : "\n" + obj.Comment));
-        Content = PageUi.Rows("Auto,*,Auto",
-            PageUi.Bar(context, [..tabs, reload, stop, pane.Export, copy]), pane,
+        var apply = PageUi.Button("筛选", "应用 WHERE 条件");
+        var clear = PageUi.Button("清除", "清除已应用的筛选");
+        var mutations = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        foreach (var action in new[] { add, edit, duplicate, delete, import }) mutations.Children.Add(action);
+        mutations.IsVisible = !obj.IsView && !db.Profile.ReadOnly;
+        operations = PageUi.Columns("*,Auto,Auto,Auto", filter, apply, clear, mutations);
+        operations.Margin = new Thickness(9, 5);
+        operations.RowDefinitions = new RowDefinitions("Auto,Auto");
+        operations.SizeChanged += (_, e) =>
+        {
+            bool narrow = e.NewSize.Width < 550 && mutations.IsVisible;
+            Grid.SetRow(mutations, narrow ? 1 : 0);
+            Grid.SetColumn(mutations, narrow ? 0 : 3);
+            Grid.SetColumnSpan(mutations, narrow ? 4 : 1);
+            operations.RowSpacing = narrow ? 4 : 0;
+        };
+        design.IsVisible = mutations.IsVisible;
+        Content = PageUi.Rows("Auto,Auto,*,Auto",
+            PageUi.Bar(context, [..tabs, reload, stop, pane.Format, pane.Export, copy, design]), operations, pane,
             PageUi.Bar(pane.Status, first, previous, pageNumber, next, perPage, size));
+        apply.Click += async (_, _) => await ApplyAsync();
+        clear.Click += async (_, _) => { filter.Text = ""; await ApplyAsync(); };
+        filter.KeyDown += async (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            await ApplyAsync();
+        };
+        design.Click += (_, _) => DesignRequested?.Invoke();
+        add.Click += async (_, _) => await WriteAsync(RowAction.Create);
+        edit.Click += async (_, _) => await WriteAsync(RowAction.Edit);
+        duplicate.Click += async (_, _) => await WriteAsync(RowAction.Duplicate);
+        delete.Click += async (_, _) => await WriteAsync(RowAction.Delete);
+        import.Click += async (_, _) => await WriteAsync(RowAction.Import);
+        pane.Grid.SelectionChanged += (_, _) => UpdateSelection();
+        pane.Grid.DoubleTapped += async (_, e) =>
+        {
+            if (mode != Tab.Data || !mutations.IsVisible || !edit.IsEnabled) return;
+            if (e.Source is Control source && source.FindAncestorOfType<DataGridRow>() != null)
+                await WriteAsync(RowAction.Edit);
+        };
         for (int i = 0; i < tabs.Length; i++)
         {
             var target = (Tab)i;
@@ -494,9 +626,11 @@ internal sealed class TablePage : UserControl
             tabs[i].Classes.Set("accent", (int)mode == i);
             tabs[i].IsEnabled = !IsRunning;
         }
-        reload.IsEnabled = !IsRunning;
+        operations.IsVisible = mode == Tab.Data;
+        operations.IsEnabled = design.IsEnabled = reload.IsEnabled = !IsRunning;
+        UpdateSelection();
         stop.IsEnabled = IsRunning;
-        pane.Export.IsVisible = mode != Tab.Ddl;
+        pane.Format.IsVisible = pane.Export.IsVisible = mode != Tab.Ddl;
         copy.IsVisible = mode == Tab.Ddl;
         copy.IsEnabled = !IsRunning && ddl.Text.Length > 0;
         first.IsVisible = previous.IsVisible = pageNumber.IsVisible = next.IsVisible =
@@ -505,6 +639,91 @@ internal sealed class TablePage : UserControl
         next.IsEnabled = !IsRunning && nextOffset.HasValue;
         size.IsEnabled = !IsRunning;
         pageNumber.Text = $"第 {offset / PageSize + 1} 页";
+    }
+
+    private void UpdateSelection()
+    {
+        bool single = !IsRunning && mode == Tab.Data && pane.Grid.SelectedItems.Count == 1 &&
+            pane.Grid.SelectedItem is DataRow row && row.Table.ExtendedProperties["Omitted"] is not true;
+        duplicate.IsEnabled = single;
+        edit.IsEnabled = delete.IsEnabled = single && fields?.AsEnumerable().Any(r => $"{r[3]}" is "PRI" or "是") == true;
+    }
+
+    private Task ApplyAsync()
+    {
+        if (IsRunning) return Task.CompletedTask;
+        applied = filter.Text?.Trim() ?? "";
+        return LoadPageAsync(0);
+    }
+
+    private async Task WriteAsync(RowAction action)
+    {
+        if (IsRunning || mode != Tab.Data || obj.IsView || db.Profile.ReadOnly ||
+            TopLevel.GetTopLevel(this) is not Window owner) return;
+        var source = pane.Grid.SelectedItem as DataRow;
+        if (action is not (RowAction.Create or RowAction.Import) && (source == null || pane.Grid.SelectedItems.Count != 1))
+            return;
+        using var cancel = new CancellationTokenSource();
+        var ct = cancel.Token;
+        job = cancel;
+        IsWriting = true;
+        UpdateButtons();
+        string location = $"{db.Profile.Name}  /  {obj.Schema}.{obj.Name}";
+        string success;
+        try
+        {
+            if (action == RowAction.Import)
+            {
+                var files = await owner.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = "导入 CSV", AllowMultiple = false,
+                    FileTypeFilter = [new FilePickerFileType("CSV") { Patterns = ["*.csv"] }]
+                });
+                if (files.Count == 0) return;
+                using var file = files[0];
+                ct.ThrowIfCancellationRequested();
+                if (!await Dialogs.ConfirmAsync(owner, "确认导入",
+                    $"将 {file.Name} 中的记录插入 {location}？\n\n文件需为 UTF-8，首行为字段名。未加引号的 \\N 表示 NULL，空字段表示空字符串。最多 8 MB、10,000 行。")) return;
+                await using var stream = await file.OpenReadAsync();
+                pane.Summary("正在导入…");
+                int count = await db.ImportAsync(obj, stream, ct);
+                success = $"已导入 {count:N0} 条";
+            }
+            else if (action == RowAction.Delete)
+            {
+                string key = string.Join("\n", fields!.AsEnumerable().Where(r => $"{r[3]}" is "PRI" or "是")
+                    .Select(r => $"{r[0]} = {source![(string)r[0]]}"));
+                if (!await Dialogs.ConfirmAsync(owner, "删除记录", $"确定从 {location} 删除这条记录？\n\n{key}")) return;
+                await db.ChangeAsync(obj, source, null, ct);
+                success = "记录已删除";
+            }
+            else
+            {
+                var metadata = await db.FieldsAsync(obj, ct);
+                ct.ThrowIfCancellationRequested();
+                var dialog = new RecordDialog(location, action, metadata, action == RowAction.Create ? null : source);
+                var values = await dialog.ShowDialog<Dictionary<string, string?>?>(owner);
+                if (values == null) return;
+                await db.ChangeAsync(obj, action == RowAction.Edit ? source : null, values, ct);
+                success = action == RowAction.Edit ? "记录已修改" : "记录已插入";
+            }
+        }
+        catch (Exception error)
+        {
+            if (ct.IsCancellationRequested || error is OperationCanceledException)
+                pane.Summary("已请求停止，请刷新确认写入结果。");
+            else if (owner.IsVisible) await Dialogs.AlertAsync(owner, "写入失败", error.Message);
+            return;
+        }
+        finally
+        {
+            IsWriting = false;
+            job = null;
+            UpdateButtons();
+        }
+        if (ct.IsCancellationRequested) return;
+        await LoadPageAsync(action == RowAction.Delete && source!.Table.Rows.Count == 1 ? Math.Max(0, offset - PageSize) : offset);
+        if (pane.Content == pane.Grid) pane.Summary($"{success}  ·  {pane.Status.Text}", PageUi.Green);
     }
 
     public Task ReloadAsync()
@@ -539,7 +758,7 @@ internal sealed class TablePage : UserControl
             }
             else if (mode == Tab.Data)
             {
-                var result = await db.PageAsync(obj, target, PageSize, token);
+                var result = await db.PageAsync(obj, target, PageSize, token, applied);
                 token.ThrowIfCancellationRequested();
                 string warning = "";
                 if (fields == null)
@@ -548,12 +767,13 @@ internal sealed class TablePage : UserControl
                     catch (Exception) when (!token.IsCancellationRequested) { warning = "  ·  未能读取字段注释"; }
                     token.ThrowIfCancellationRequested();
                 }
-                pane.Display(result.Data, fields, target);
+                pane.Display(result.Data, fields, target, obj.IsView ? null : obj);
                 int count = result.Data.Rows.Count;
                 if (result.Truncated && count > 0 && target <= int.MaxValue - count)
                     nextOffset = target + count;
                 summary = count == 0 ? "本页没有记录" : $"第 {target + 1L} – {target + (long)count} 条记录";
                 if (result.Message.Length > 0) summary += $"  ·  {result.Message}";
+                if (applied.Length > 0) summary = "已筛选  ·  " + summary;
                 summary += warning;
             }
             else

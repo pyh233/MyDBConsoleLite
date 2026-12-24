@@ -3,7 +3,7 @@ using System.Diagnostics;
 
 namespace MyDBConsoleLite;
 
-internal sealed class TablePage : UserControl
+internal sealed partial class TablePage : UserControl
 {
     private enum Tab { Data, Structure, Indexes, Ddl }
 
@@ -27,7 +27,7 @@ internal sealed class TablePage : UserControl
     ];
     private readonly ToolStripButton reload = PageStyle.Button("刷新", "重新读取当前内容", PageStyle.Blue);
     private readonly ToolStripButton stop = PageStyle.Button("停止", "取消读取", PageStyle.Red);
-    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前页面为 CSV", PageStyle.Blue);
+    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前页为 CSV、JSON 或 SQL", PageStyle.Blue);
     private readonly ToolStripButton copy = PageStyle.Button("复制 DDL", "复制创建语句", PageStyle.Blue);
     private readonly ToolStripButton first = PageStyle.Button("首页", "回到第一页", PageStyle.Blue);
     private readonly ToolStripButton previous = PageStyle.Button("上一页", "上一页", PageStyle.Blue);
@@ -57,7 +57,7 @@ internal sealed class TablePage : UserControl
         footer.BackColor = PageStyle.Light;
         document.Controls.AddRange([ddl, errorText]);
         document.Visible = false;
-        Controls.AddRange([grid, document, footer, bar]);
+        Controls.AddRange([grid, document, footer, RecordTools(), bar]);
         for (int i = 0; i < tabs.Length; i++)
         {
             Tab target = (Tab)i;
@@ -83,7 +83,7 @@ internal sealed class TablePage : UserControl
             SetStatus("正在停止…");
             _ = loading.CancelAsync();
         };
-        export.Click += (_, _) => GridTools.ExportCsv(grid);
+        export.Click += (_, _) => GridTools.Export(grid, session.Profile.Kind, tab == Tab.Data && !obj.IsView ? obj : null, tab == Tab.Data ? fields : null);
         copy.Click += (_, _) =>
         {
             try
@@ -106,6 +106,7 @@ internal sealed class TablePage : UserControl
             item.ForeColor = item.Checked ? Color.White : PageStyle.Ink;
             item.Enabled = ready;
         }
+        UpdateRecordButtons();
         reload.Enabled = ready;
         stop.Enabled = !ready;
         export.Visible = tab != Tab.Ddl;
@@ -156,7 +157,7 @@ internal sealed class TablePage : UserControl
             }
             else if (tab == Tab.Data)
             {
-                var page = await session.PageAsync(obj, target, limit, token);
+                var page = await session.PageAsync(obj, target, limit, token, condition);
                 token.ThrowIfCancellationRequested();
                 string warning = "";
                 if (fields is null)

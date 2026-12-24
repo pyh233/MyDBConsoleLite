@@ -37,7 +37,9 @@ internal sealed partial class MainForm
             if (Body is not DataGridView grid || grid.ColumnCount == 0 || grid.CurrentRow == null) return Target;
             string name = $"{grid.CurrentRow.Cells[0].Value}";
             return Target.Group == "查询" ? Target with { Query = name } :
-                Target with { Object = new DbObject(Target.Schema, name, Target.Group == "视图", "") };
+                Target with { Object = new DbObject(Target.Schema, name, Target.Group == "视图",
+                    grid.CurrentRow.DataBoundItem is DataRowView row && row.Row.Table.Columns.Contains("注释")
+                        ? $"{row["注释"]}" : "") };
         }
     }
 
@@ -57,6 +59,11 @@ internal sealed partial class MainForm
 
     private bool CanClose(Page[] pages)
     {
+        if (pages.Any(p => p.Body is TablePage { IsWriting: true }))
+        {
+            Warn("记录正在写入。请等待操作完成，或点击停止后再关闭。");
+            return false;
+        }
         if (pages.Any(p => p.Body is QueryPage { IsRunning: true }) &&
             MessageBox.Show(this, "查询仍在运行。关闭页面会请求取消，已执行的修改可能仍然有效。是否继续？",
                 "关闭查询", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)

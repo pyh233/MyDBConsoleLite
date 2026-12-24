@@ -48,7 +48,8 @@ internal static class Dialogs
     public static Task<string?> PromptAsync(Window owner, string title, string value, bool password = false) =>
         ShowAsync(owner, title, "", true, new TextBox
         {
-            Text = value, PasswordChar = password ? '●' : '\0', Watermark = password ? "密码" : "查询名称"
+            Text = value, PasswordChar = password ? '●' : '\0', IsUndoEnabled = !password,
+            Watermark = password ? "密码" : "请输入名称"
         });
 
     private static Task<string?> ShowAsync(Window owner, string title, string body, bool cancel, TextBox? field)

@@ -75,6 +75,11 @@ internal sealed partial class MainForm
         {
             Item("打开", () => OpenNode(node));
             Item("新建查询", () => NewQuery());
+            if (sessions.TryGetValue(t.Id, out var session) && !session.Profile.ReadOnly)
+            {
+                Item("新建表…", () => _ = Guard(() => DesignAsync(null)));
+                if (t.Object is { IsView: false }) Item("设计表…", () => _ = Guard(() => DesignAsync(t.Object)));
+            }
             if (t.Object != null && sessions.TryGetValue(t.Id, out var db))
             {
                 Item("生成 SELECT", () => AddQuery(db, t.Schema, $"SELECT * FROM {db.Qualified(t.Object)} LIMIT 100;"));

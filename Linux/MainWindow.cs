@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
@@ -10,7 +11,7 @@ using Avalonia.Platform.Storage;
 
 namespace MyDBConsoleLite;
 
-internal sealed class MainWindow : Window
+internal sealed partial class MainWindow : Window
 {
     private readonly ComboBox profiles = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox schemas = new() { HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "选择数据库或架构" };
@@ -22,6 +23,10 @@ internal sealed class MainWindow : Window
     private readonly Button connect = PageUi.Button("连接", "连接或断开所选数据库", PageUi.Green);
     private readonly Button edit = PageUi.Button("编辑", "修改连接");
     private readonly Button remove = PageUi.Button("移除", "移除本地连接配置");
+    private readonly Button updates = PageUi.Button("检查更新", "检查 GitHub 上的最新正式版");
+    private readonly Button createSchema = PageUi.Button("＋", "新建数据库或模式，生成 SQL", PageUi.Green);
+    private readonly Inspector inspector;
+    private DbObject? inspected;
     private readonly TextBlock welcome = new()
     {
         Text = "MyDBConsole Lite\n\n连接数据库后，双击左侧对象浏览数据。\n按 Ctrl+N 打开 SQL 编辑器。",
@@ -30,6 +35,10 @@ internal sealed class MainWindow : Window
     };
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<Profile> saved = [];
+    private sealed record Workspace(DbSession Session, string[] Schemas, int Schema, string Category,
+        string Filter, TabItem[] Tabs, int SelectedTab, DbObject? Inspected);
+    private readonly Dictionary<Guid, Workspace> background = [];
+    private bool updatingProfiles;
     private LocalStore? store;
     private DbSession? db;
     private List<DbObject> catalog = [];
@@ -55,14 +64,17 @@ internal sealed class MainWindow : Window
         FontSize = 14;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         var newConnection = Action("＋ 连接", "新建连接", () => EditAsync(null), PageUi.Green);
+        var inspect = PageUi.Button("查看", "显示或收起对象信息和 DDL", PageUi.Blue);
         var bar = PageUi.Bar(context, newConnection,
             Action("新建查询", "Ctrl+N", NewAsync, PageUi.Blue),
             Action("打开", "打开 SQL 文件  Ctrl+O", OpenFileAsync),
             Action("保存", "保存到本地查询  Ctrl+S", () => SaveAsync(false)),
             Action("另存为", "保存 SQL 文件  Ctrl+Shift+S", () => SaveAsync(true)),
+            Action("新建表", "设计字段及表选项，生成 SQL", () => DesignAsync(null), PageUi.Green),
             Action("表列表", "查看表统计和注释", ShowTablesAsync, PageUi.Blue),
             Action("刷新", "刷新对象和当前表  F5", RefreshAsync),
-            Action("关闭页", "Ctrl+W", () => CloseTabAsync(Active)));
+            Action("关闭页", "Ctrl+W", () => CloseTabAsync(Active)), inspect, updates);
+        updates.Click += (_, _) => Run(CheckUpdatesAsync);
         bar.Padding = new Thickness(12, 10);
         connect.Click += (_, _) => Run(() => ChangeConnectionAsync(null));
         edit.Click += (_, _) => Run(() => EditAsync(Selected));
@@ -73,14 +85,15 @@ internal sealed class MainWindow : Window
         side.Children.Add(new TextBlock { Text = "连接", FontWeight = FontWeight.SemiBold });
         side.Children.Add(profiles);
         side.Children.Add(actions);
-        side.Children.Add(schemas);
+        createSchema.Click += (_, _) => Run(CreateSchemaAsync);
+        side.Children.Add(PageUi.Columns("*,Auto", schemas, createSchema));
         side.Children.Add(groups);
         side.Children.Add(search);
         var navigation = PageUi.Rows("Auto,*", side, items);
         navigation.Background = PageUi.Light;
-        var body = new Grid { ColumnDefinitions = new ColumnDefinitions("256,5,*") };
+        var body = new Grid { ColumnDefinitions = new ColumnDefinitions("256,5,*,0,0") };
         body.ColumnDefinitions[0].MinWidth = 218;
-        body.ColumnDefinitions[2].MinWidth = 570;
+        body.ColumnDefinitions[2].MinWidth = 390;
         var splitter = new GridSplitter { Background = PageUi.Line, ResizeDirection = GridResizeDirection.Columns };
         var work = new Grid { Children = { tabs, welcome } };
         Grid.SetColumn(splitter, 1);
@@ -88,20 +101,51 @@ internal sealed class MainWindow : Window
         body.Children.Add(navigation);
         body.Children.Add(splitter);
         body.Children.Add(work);
+        var divider = new GridSplitter
+        {
+            Background = PageUi.Line, ResizeDirection = GridResizeDirection.Columns, IsVisible = false
+        };
+        void SetInspector(bool show)
+        {
+            if (show && body.ColumnDefinitions[0].ActualWidth > Bounds.Width - 690)
+                body.ColumnDefinitions[0].Width = new GridLength(Math.Max(218, Bounds.Width - 690));
+            inspector!.IsVisible = divider.IsVisible = show;
+            inspect.Classes.Set("accent", show);
+            body.ColumnDefinitions[3].Width = new GridLength(show ? 5 : 0);
+            body.ColumnDefinitions[4].MinWidth = show ? 215 : 0;
+            body.ColumnDefinitions[4].Width = new GridLength(show ? 280 : 0);
+            inspector.Display(show ? db : null, show ? inspected : null);
+        }
+        inspector = new Inspector(() => SetInspector(false)) { IsVisible = false };
+        inspect.Click += (_, _) => SetInspector(!inspector.IsVisible);
+        Grid.SetColumn(divider, 3);
+        Grid.SetColumn(inspector, 4);
+        body.Children.Add(divider);
+        body.Children.Add(inspector);
         Content = PageUi.Rows("Auto,*,Auto", bar, body,
             new Border { Background = PageUi.Light, Padding = new Thickness(10, 7), Child = status });
-        profiles.SelectionChanged += (_, _) => UpdateActions();
+        ToolTip.SetTip(profiles, "● 表示已连接。切换连接时会保留查询和表页。");
+        profiles.SelectionChanged += (_, _) =>
+        {
+            if (!updatingProfiles && !busy && profiles.SelectedIndex >= 0) SwitchProfile();
+        };
         schemas.SelectionChanged += (_, _) =>
         {
             if (!switching) Run(LoadAsync);
         };
         search.TextChanged += (_, _) => RenderItems();
+        items.SelectionChanged += (_, _) =>
+        {
+            if (items.SelectedItem is ListBoxItem selected) Inspect(selected.Tag as DbObject);
+        };
         items.DoubleTapped += (_, _) => OpenItem();
         items.KeyDown += (_, e) => { if (e.Key == Key.Enter) OpenItem(); };
-        tabs.SelectionChanged += (_, _) =>
+        tabs.SelectionChanged += (_, e) =>
         {
+            if (switching || e.Source != tabs) return;
             welcome.IsVisible = tabs.Items.Count == 0;
             if (Active?.Tag is Document d && schemas.Items.Contains(d.Schema)) schemas.SelectedItem = d.Schema;
+            Inspect((Active?.Tag as Document)?.Table);
             UpdateActions();
         };
         KeyDown += Shortcut;
@@ -113,7 +157,7 @@ internal sealed class MainWindow : Window
         });
         Closing += (_, e) =>
         {
-            if (confirmed || !NeedsConfirmation()) return;
+            if (confirmed || !NeedsConfirmation() && !background.Values.Any(w => w.Tabs.Any(NeedsConfirmation))) return;
             e.Cancel = true;
             if (prompting) return;
             prompting = true;
@@ -128,10 +172,22 @@ internal sealed class MainWindow : Window
         {
             closed = true;
             lifetime.Cancel();
+            inspector.Display(null, null);
             foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
             if (db != null) _ = db.DisposeAsync();
+            foreach (var workspace in background.Values)
+            {
+                foreach (var tab in workspace.Tabs) Stop(tab);
+                _ = workspace.Session.DisposeAsync();
+            }
         };
         UpdateActions();
+    }
+
+    private void Inspect(DbObject? table)
+    {
+        inspected = table;
+        if (inspector.IsVisible) inspector.Display(db, table);
     }
 
     private static StackPanel Row(params Control[] children)
@@ -151,7 +207,7 @@ internal sealed class MainWindow : Window
     private Button Group(string title)
     {
         var button = PageUi.Button(title, title == "查询" ? "保存在本机的查询" : title, PageUi.Blue);
-        button.Click += (_, _) => { category = title; RenderItems(); };
+        button.Click += (_, _) => { category = title; Inspect(null); RenderItems(); };
         return button;
     }
 
@@ -185,20 +241,69 @@ internal sealed class MainWindow : Window
 
     private void Profiles(Guid selected)
     {
+        updatingProfiles = true;
         saved.Clear();
         saved.AddRange(store!.Entries);
-        profiles.ItemsSource = new[] { "本地示例" }.Concat(saved.Select(p => p.Name)).ToArray();
+        string Mark(Guid id, string title) => db?.Profile.Id == id || background.ContainsKey(id) ? "● " + title : title;
+        profiles.ItemsSource = new[] { Mark(Guid.Empty, "本地示例") }.Concat(saved.Select(p => Mark(p.Id, p.Name))).ToArray();
         profiles.SelectedIndex = saved.FindIndex(p => p.Id == selected) + 1;
+        updatingProfiles = false;
         UpdateActions();
+    }
+
+    private void HideWorkspace()
+    {
+        if (db != null)
+            background.Add(db.Profile.Id, new Workspace(db, schemas.Items.OfType<string>().ToArray(),
+                schemas.SelectedIndex, category, search.Text ?? "", tabs.Items.OfType<TabItem>().ToArray(),
+                tabs.SelectedIndex, inspected));
+        db = null;
+        revision++;
+        Inspect(null);
+        tabs.Items.Clear();
+        schemas.ItemsSource = null;
+        items.ItemsSource = null;
+        catalog.Clear();
+        category = "表";
+        search.Text = "";
+        welcome.IsVisible = true;
+    }
+
+    private void SwitchProfile()
+    {
+        var id = Selected?.Id ?? Guid.Empty;
+        if (db?.Profile.Id == id) return;
+        switching = true;
+        try
+        {
+            HideWorkspace();
+            if (background.Remove(id, out var workspace))
+            {
+                db = workspace.Session;
+                schemas.ItemsSource = workspace.Schemas;
+                schemas.SelectedIndex = workspace.Schema;
+                category = workspace.Category;
+                search.Text = workspace.Filter;
+                foreach (var tab in workspace.Tabs) tabs.Items.Add(tab);
+                tabs.SelectedIndex = workspace.SelectedTab;
+                welcome.IsVisible = tabs.ItemCount == 0;
+                Inspect(workspace.Inspected);
+            }
+            status.Text = db == null ? "点「连接」打开所选数据库" : "请选择数据库或架构";
+        }
+        finally { switching = false; UpdateActions(); }
+        if (db != null) Run(LoadAsync);
     }
 
     private void UpdateActions()
     {
-        profiles.IsEnabled = db == null && !busy;
+        profiles.IsEnabled = !busy;
         connect.Content = db == null ? "连接" : "断开";
         connect.IsEnabled = !busy && profiles.SelectedIndex >= 0;
         edit.IsEnabled = remove.IsEnabled = !busy && db == null && Selected != null;
         schemas.IsEnabled = db != null && !busy;
+        createSchema.IsVisible = db is { Profile.ReadOnly: false } && db.Profile.Kind != DbKind.SQLite;
+        createSchema.IsEnabled = !busy;
         context.Text = db == null ? "" : $"{db.Profile.Name}  /  {Schema}" + (db.Profile.ReadOnly ? "  ·  只读" : "");
     }
 
@@ -207,12 +312,33 @@ internal sealed class MainWindow : Window
         if (busy || store == null) return;
         var dialog = new ConnectionDialog(profile);
         if (await dialog.ShowDialog<DbSession?>(this) is not { } connected) return;
-        if (db != null && !await DisconnectAsync())
+        await ChangeConnectionAsync(connected, dialog.TakeSecret());
+    }
+
+    private async Task CheckUpdatesAsync()
+    {
+        if (!updates.IsEnabled) return;
+        updates.IsEnabled = false;
+        updates.Content = "检查中…";
+        try
         {
-            await connected.DisposeAsync();
-            return;
+            var (available, message) = await Updates.CheckAsync(lifetime.Token);
+            if (closed) return;
+            if (!available)
+                await Dialogs.AlertAsync(this, "检查更新", message);
+            else if (await Dialogs.ConfirmAsync(this, "检查更新", message + "\n\n在浏览器中打开 GitHub 发布页？"))
+                Process.Start(new ProcessStartInfo(Updates.LatestUrl) { UseShellExecute = true });
         }
-        await ChangeConnectionAsync(connected);
+        catch (Exception) when (closed) { }
+        catch (Exception error)
+        {
+            await Dialogs.AlertAsync(this, "检查更新失败", error.Message);
+        }
+        finally
+        {
+            updates.Content = "检查更新";
+            updates.IsEnabled = true;
+        }
     }
 
     private async Task RemoveAsync()
@@ -221,11 +347,38 @@ internal sealed class MainWindow : Window
         if (!await Dialogs.ConfirmAsync(this, "移除连接", $"移除“{profile.Name}”和本地保存的查询？数据库本身将保留。")) return;
         store!.Remove(profile.Id);
         Profiles(Guid.Empty);
+        SwitchProfile();
+        await SecretStore.RemoveAsync(profile, lifetime.Token);
     }
 
-    private async Task ChangeConnectionAsync(DbSession? connected)
+    private async Task SaveProfileAsync(Profile profile, string? secret)
     {
-        if (db != null) { await DisconnectAsync(); return; }
+        var old = saved.SingleOrDefault(p => p.Id == profile.Id);
+        store!.Save(profile);
+        try
+        {
+            if (profile.SavePassword && secret != null)
+            {
+                try { await SecretStore.SaveAsync(profile, secret, lifetime.Token); }
+                catch (IOException error)
+                {
+                    profile = profile with { SavePassword = false };
+                    store.Save(profile);
+                    await Dialogs.AlertAsync(this, "密码未保存", error.Message);
+                }
+            }
+            if (old is { SavePassword: true } && (!profile.SavePassword || SecretStore.Key(old) != SecretStore.Key(profile)))
+            {
+                try { await SecretStore.RemoveAsync(old, lifetime.Token); }
+                catch (IOException error) { await Dialogs.AlertAsync(this, "清理密钥环", error.Message); }
+            }
+        }
+        finally { Profiles(db?.Profile.Id ?? profile.Id); }
+    }
+
+    private async Task ChangeConnectionAsync(DbSession? connected, string? secret = null)
+    {
+        if (connected == null && db != null) { await DisconnectAsync(); return; }
         if (busy || store == null || closed)
         {
             if (connected != null) await connected.DisposeAsync();
@@ -239,22 +392,29 @@ internal sealed class MainWindow : Window
             var p = Selected;
             if (opening == null && p != null)
             {
-                string? password = p.Kind == DbKind.SQLite ? "" :
-                    await Dialogs.PromptAsync(this, $"密码  ·  {p.User} @ {p.Host}", "", true);
+                string? password = p.Kind == DbKind.SQLite ? "" : await SecretStore.LookupAsync(p, lifetime.Token);
+                password ??= await Dialogs.PromptAsync(this, $"密码  ·  {p.User} @ {p.Host}", "", true);
                 if (password == null) return;
                 status.Text = $"正在连接 {p.Name}…";
-                opening = await DbSession.OpenAsync(p, password, lifetime.Token);
+                try { opening = await DbSession.OpenAsync(p, password, lifetime.Token); }
+                catch (Exception error) when (password.Length > 0 && !closed)
+                {
+                    await Dialogs.AlertAsync(this, "无法连接", error.Message.Replace(password, "••••"));
+                    return;
+                }
             }
             opening ??= await DbSession.DemoAsync(lifetime.Token);
             var names = await opening.SchemasAsync(lifetime.Token);
             if (closed) return;
             if (connected != null)
             {
-                store.Save(connected.Profile);
-                Profiles(connected.Profile.Id);
+                await SaveProfileAsync(connected.Profile, secret);
+                if (closed) return;
             }
-            db = opening;
             switching = true;
+            if (db != null) HideWorkspace();
+            db = opening;
+            Profiles(db.Profile.Id);
             schemas.ItemsSource = names;
             schemas.SelectedIndex = names.Count == 0 || db.Profile.Kind == DbKind.MySql &&
                 db.Profile.Database.Length == 0 && names.Count > 1 ? -1 : 0;
@@ -290,14 +450,11 @@ internal sealed class MainWindow : Window
         busy = true;
         var old = db;
         db = null;
-        revision++;
         foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
-        tabs.Items.Clear();
-        schemas.ItemsSource = null;
-        items.ItemsSource = null;
-        catalog.Clear();
-        category = "表";
-        search.Text = "";
+        switching = true;
+        HideWorkspace();
+        switching = false;
+        Profiles(old.Profile.Id);
         status.Text = "已断开。选择其他连接或新建连接。";
         UpdateActions();
         try { await old.DisposeAsync(); }
@@ -310,6 +467,7 @@ internal sealed class MainWindow : Window
         int current = ++revision;
         catalog.Clear();
         items.ItemsSource = null;
+        if (inspected?.Schema != Schema) Inspect(null);
         UpdateActions();
         if (db == null || Schema.Length == 0) return;
         status.Text = "正在加载对象…";
@@ -336,6 +494,19 @@ internal sealed class MainWindow : Window
                 Tag = target, Padding = new Thickness(12, 5), FontSize = 13
             };
             ToolTip.SetTip(row, tip == "" ? name : name + "\n" + tip);
+            if (target is DbObject { IsView: false } table && !db.Profile.ReadOnly)
+                row.ContextMenu = TableMenu(db, table);
+            if (target is SavedQuery query)
+            {
+                var delete = new MenuItem { Header = "移除查询" };
+                delete.Click += (_, _) => Run(async () =>
+                {
+                    if (!await Dialogs.ConfirmAsync(this, "移除查询", $"删除本机保存的查询「{query.Name}」？")) return;
+                    store!.Remove(query);
+                    RenderItems();
+                });
+                row.ContextMenu = new ContextMenu { Items = { delete } };
+            }
             data.Add(row);
         }
         if (category == "查询")
@@ -392,11 +563,19 @@ internal sealed class MainWindow : Window
         return tab;
     }
 
-    private QueryPage AddQuery(string sql, string? name = null, string? savedName = null)
+    private QueryPage AddQuery(string sql, string? name = null, string? savedName = null, bool allowEmptySchema = false)
     {
-        RequireDatabase();
-        var page = new QueryPage(db!, Schema, sql);
-        AddTab(new Document(Schema, name ?? $"查询 {++number}", savedName), page);
+        if (!allowEmptySchema || db == null) RequireDatabase();
+        var source = db!;
+        string schema = Schema;
+        var page = new QueryPage(source, schema, sql);
+        page.HistoryRequested += text =>
+        {
+            if (source != db) return;
+            if (schema != "") schemas.SelectedItem = schema;
+            AddQuery(text, "历史查询", allowEmptySchema: allowEmptySchema);
+        };
+        AddTab(new Document(schema, name ?? $"查询 {++number}", savedName), page);
         return page;
     }
 
@@ -462,8 +641,23 @@ internal sealed class MainWindow : Window
             d.Schema == table.Schema && d.Table?.Name == table.Name);
         if (tab != null) { tabs.SelectedItem = tab; return; }
         var page = new TablePage(db, table);
+        page.DesignRequested += () => Run(() => DesignAsync(table));
         AddTab(new Document(table.Schema, table.Name, Table: table), page);
         await page.ReloadAsync();
+    }
+
+    private async Task DesignAsync(DbObject? table)
+    {
+        RequireDatabase();
+        var source = db!;
+        if (source.Profile.ReadOnly) throw new InvalidOperationException("只读连接不能修改表结构。");
+        string schema = table?.Schema ?? Schema;
+        if (schema != Schema) schemas.SelectedItem = schema;
+        var design = await source.DesignerAsync(schema, table, lifetime.Token);
+        if (source != db || schema != Schema || closed) return;
+        var dialog = new TableDesigner(design, source.Profile.Kind, schema, table == null);
+        string? sql = await dialog.ShowDialog<string?>(this);
+        if (sql != null) Preview(source, schema, (table == null ? "新建 · " : "设计 · ") + design.Name, sql);
     }
 
     private async Task ShowTablesAsync()
@@ -475,10 +669,17 @@ internal sealed class MainWindow : Window
         if (tab == null)
         {
             var grid = ResultsGrid.Create();
+            DbObject? SelectedTable() => grid.SelectedItem is DataRow row
+                ? catalog.FirstOrDefault(o => o.Schema == schema && o.Name == $"{row[0]}") ??
+                    new DbObject(schema, $"{row[0]}", false, "")
+                : null;
+            grid.SelectionChanged += (_, _) =>
+            {
+                if (Active?.Content == grid) Inspect(SelectedTable());
+            };
             grid.DoubleTapped += (_, _) =>
             {
-                if (grid.SelectedItem is DataRow row)
-                    Run(() => OpenTableAsync(new DbObject(schema, $"{row[0]}", false, "")));
+                if (SelectedTable() is { } table) Run(() => OpenTableAsync(table));
             };
             tab = AddTab(new Document(schema, "表 · " + schema), grid);
         }
@@ -495,12 +696,14 @@ internal sealed class MainWindow : Window
         else if (Active?.Content is DataGrid && Active.Tag is Document doc && doc.Schema == Schema)
             await ShowTablesAsync();
         await LoadAsync();
+        if (inspector.IsVisible) inspector.Reload();
     }
 
     private bool NeedsConfirmation() => tabs.Items.OfType<TabItem>().Any(NeedsConfirmation);
-    private static bool NeedsConfirmation(TabItem tab) => tab.Content is QueryPage { Dirty: true } or QueryPage { IsRunning: true };
+    private static bool NeedsConfirmation(TabItem tab) => tab.Content is QueryPage { Dirty: true } or QueryPage { IsRunning: true }
+        or TablePage { IsWriting: true };
     private Task<bool> ConfirmCloseAsync() => Dialogs.ConfirmAsync(this, "关闭查询",
-        "仍有未保存或正在运行的查询。继续将放弃未保存的修改，并请求停止运行中的查询。已执行的修改可能仍然有效。");
+        "仍有未保存的 SQL 或正在执行的操作。继续将放弃未保存的修改，并请求停止操作。已执行的修改可能仍然有效。");
 
     private static void Stop(TabItem tab)
     {

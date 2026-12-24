@@ -101,7 +101,9 @@ internal sealed partial class DbSession
     }
 
     public Task<DataTable> ColumnsAsync(DbObject obj, CancellationToken ct)
-        => MetadataAsync(obj, Profile.Kind switch
+        => MetadataAsync(obj, ColumnsSql(), ct);
+
+    private string ColumnsSql() => Profile.Kind switch
         {
             DbKind.SQLite => """
                 SELECT name AS 字段名, type AS 类型, NULL AS 注释,
@@ -131,7 +133,7 @@ internal sealed partial class DbSession
                 WHERE n.nspname=@schema AND c.relname=@name AND a.attnum>0 AND NOT a.attisdropped
                 ORDER BY a.attnum
                 """
-        }, ct);
+        };
 
     public Task<DataTable> IndexesAsync(DbObject obj, CancellationToken ct)
         => MetadataAsync(obj, Profile.Kind switch

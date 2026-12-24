@@ -10,7 +10,7 @@
 // Resolve only the selected client. An absent client must not break SQLite
 // or the other network driver. The ABI-specific headers stay out of Swift.
 #define MYSQL_SYMBOLS(X) \
-    X(mysql_server_init) X(mysql_thread_init) X(mysql_thread_end) X(mysql_init) \
+    X(mysql_get_ssl_cipher) X(mysql_server_init) X(mysql_thread_init) X(mysql_thread_end) X(mysql_init) \
     X(mysql_options) X(mysql_real_connect) X(mysql_close) X(mysql_thread_id) \
     X(mysql_real_query) X(mysql_use_result) X(mysql_fetch_row) X(mysql_fetch_fields) \
     X(mysql_num_fields) X(mysql_fetch_lengths) X(mysql_free_result) X(mysql_errno) \
@@ -30,16 +30,14 @@ static pthread_once_t mysql_once = PTHREAD_ONCE_INIT, pg_once = PTHREAD_ONCE_INI
 static bool mysql_ready, pg_ready;
 
 static void load_mysql(void) {
-    void *handle = dlopen("/opt/homebrew/opt/mysql/lib/libmysqlclient.24.dylib", RTLD_NOW | RTLD_LOCAL);
-    if (!handle) handle = dlopen("/opt/homebrew/opt/mysql-client/lib/libmysqlclient.24.dylib", RTLD_NOW | RTLD_LOCAL);
+    void *handle = dlopen("@executable_path/../Frameworks/libmariadb.3.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!handle) return;
     MYSQL_SYMBOLS(RESOLVE)
     mysql_ready = p_mysql_server_init(0, NULL, NULL) == 0;
 }
 
 static void load_pg(void) {
-    void *handle = dlopen("/opt/homebrew/opt/libpq/lib/libpq.5.dylib", RTLD_NOW | RTLD_LOCAL);
-    if (!handle) handle = dlopen("/opt/anaconda3/lib/libpq.5.dylib", RTLD_NOW | RTLD_LOCAL);
+    void *handle = dlopen("@executable_path/../Frameworks/libpq.5.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!handle) return;
     PG_SYMBOLS(RESOLVE)
     pg_ready = true;
@@ -69,15 +67,24 @@ static MYSQL *mysql_login(NDConnection *db, const char *database, char *error, s
         return NULL;
     }
     unsigned int timeout = 7, local = 0, protocol = MYSQL_PROTOCOL_TCP;
-    unsigned int sslMode = db->ssl ? SSL_MODE_REQUIRED : SSL_MODE_PREFERRED;
+    my_bool preferTLS = 1, verify = db->ssl;
+    // The shipped connector includes the authentication plugins. Never search
+    // an environment-supplied directory for plugins requested by the server.
     if (p_mysql_options(conn, MYSQL_OPT_CONNECT_TIMEOUT, &timeout) ||
         p_mysql_options(conn, MYSQL_OPT_LOCAL_INFILE, &local) ||
         p_mysql_options(conn, MYSQL_OPT_PROTOCOL, &protocol) ||
         p_mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4") ||
-        p_mysql_options(conn, MYSQL_OPT_SSL_MODE, &sslMode) ||
+        p_mysql_options(conn, MYSQL_PLUGIN_DIR, "/dev/null") ||
+        p_mysql_options(conn, MYSQL_OPT_SSL_ENFORCE, &preferTLS) ||
+        p_mysql_options(conn, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify) ||
         !p_mysql_real_connect(conn, db->host, db->user, db->password,
                               *database ? database : NULL, db->port, NULL, 0)) {
         fail(error, capacity, p_mysql_error(conn));
+        p_mysql_close(conn);
+        return NULL;
+    }
+    if (db->ssl && !p_mysql_get_ssl_cipher(conn)) {
+        fail(error, capacity, "服务器未建立要求的 TLS 加密连接");
         p_mysql_close(conn);
         return NULL;
     }
@@ -220,7 +227,7 @@ NDConnection *nd_open(bool postgres, const char *host, int port, const char *use
     if (postgres) {
         pthread_once(&pg_once, load_pg);
         if (!pg_ready) {
-            fail(error, capacity, "找不到 PostgreSQL 客户端库 libpq.5.dylib，请安装 Homebrew libpq");
+            fail(error, capacity, "无法加载内置 PostgreSQL 驱动，请重新安装完整的应用");
             goto bad;
         }
         char portText[16];
@@ -246,7 +253,7 @@ NDConnection *nd_open(bool postgres, const char *host, int port, const char *use
     } else {
         pthread_once(&mysql_once, load_mysql);
         if (!mysql_ready) {
-            fail(error, capacity, "找不到 MySQL 客户端库 libmysqlclient.24.dylib，请安装 Homebrew mysql 或 mysql-client");
+            fail(error, capacity, "无法加载内置 MySQL / MariaDB 驱动，请重新安装完整的应用");
             goto bad;
         }
         db->port = (unsigned int)port;

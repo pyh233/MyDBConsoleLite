@@ -23,6 +23,10 @@ internal sealed class ConnectionDialog : Window
     private readonly TextBox port = new() { MaxLength = 5 };
     private readonly TextBox user = new();
     private readonly TextBox password = new() { PasswordChar = '●', IsUndoEnabled = false, Watermark = "仅本次使用" };
+    private readonly CheckBox remember = new() { Content = "保存密码到系统密钥环" };
+    private string? pendingSecret;
+
+    internal string? TakeSecret() => Interlocked.Exchange(ref pendingSecret, null);
     private readonly TextBox database = new();
     private readonly CheckBox tls = new() { Content = "强制 TLS，验证服务器证书和主机名" };
     private readonly CheckBox readOnly = new() { Content = "只读模式" };
@@ -53,6 +57,9 @@ internal sealed class ConnectionDialog : Window
         if (Kind == DbKind.SQLite) filePath.Text = original.Database;
         else database.Text = original.Database;
         tls.IsChecked = original.Tls;
+        remember.IsEnabled = SecretStore.Available;
+        remember.IsChecked = original.SavePassword && remember.IsEnabled;
+        ToolTip.SetTip(remember, "需要系统 Secret Service 和 /usr/bin/secret-tool。未勾选时仅本次使用密码。");
         readOnly.IsChecked = original.ReadOnly;
 
         fields.Children.Add(Row("连接名称", name));
@@ -67,6 +74,7 @@ internal sealed class ConnectionDialog : Window
         network.Children.Add(Row("主机", address));
         network.Children.Add(Row("用户名", user));
         network.Children.Add(Row("密码", password));
+        network.Children.Add(Row("", remember));
         network.Children.Add(Row("数据库", database));
         network.Children.Add(Row("", tls));
         var files = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 8 };
@@ -110,7 +118,8 @@ internal sealed class ConnectionDialog : Window
             if (NewFile) readOnly.IsChecked = false;
             Configure();
         };
-        tls.IsCheckedChanged += (_, _) => Configure();
+        tls.IsCheckedChanged += (_, _) => { password.Text = ""; Configure(); };
+        remember.IsCheckedChanged += (_, _) => Hint();
         foreach (var field in new[] { host, port, user, password, database, filePath })
             field.TextChanging += (_, _) => Hint();
         readOnly.IsCheckedChanged += (_, _) => Hint();
@@ -153,9 +162,15 @@ internal sealed class ConnectionDialog : Window
 
     private void Hint()
     {
+        password.Watermark = remember.IsChecked == true
+            ? original.SavePassword ? "连接地址等设置未变时可留空使用已存密码" : "连接成功后保存"
+            : "仅本次使用";
         status.Text = Kind == DbKind.SQLite
             ? NewFile ? "保存并连接时才会创建文件，已有文件不会被覆盖。" : "请选择已有的 SQLite 数据库文件。"
-            : tls.IsChecked == true ? "密码不会保存，下次连接时需要重新输入。" : "未强制 TLS，连接可能回退到明文传输。";
+            : tls.IsChecked != true ? "未强制 TLS，连接可能回退到明文传输。"
+            : !remember.IsEnabled ? "未检测到 secret-tool，密码仅本次使用。"
+            : remember.IsChecked == true ? "测试连接不会保存密码。请点「保存并连接」。"
+            : "密码不会保存，下次连接时需要重新输入。";
     }
 
     private async Task BrowseAsync()
@@ -206,7 +221,7 @@ internal sealed class ConnectionDialog : Window
             Kind = Kind, Name = name.Text?.Trim() ?? "", Host = file ? "" : host.Text?.Trim() ?? "",
             Port = number, User = file ? "" : user.Text?.Trim() ?? "",
             Database = file ? filePath.Text ?? "" : database.Text?.Trim() ?? "",
-            Tls = !file && tls.IsChecked == true, SavePassword = false,
+            Tls = !file && tls.IsChecked == true, SavePassword = !file && remember.IsChecked == true,
             ReadOnly = !fresh && readOnly.IsChecked == true
         };
         if (!testing && profile.Name.Length == 0) { name.Focus(); status.Text = "请填写连接名称。"; return; }
@@ -229,6 +244,17 @@ internal sealed class ConnectionDialog : Window
         status.Text = "正在连接…";
         try
         {
+            if (profile.SavePassword && original.SavePassword && secret.Length == 0 &&
+                SecretStore.Key(original) == SecretStore.Key(profile))
+            {
+                var saved = await SecretStore.LookupAsync(original, ct);
+                if (saved == null)
+                {
+                    status.Text = "无法读取密钥环，请重新输入密码或取消保存。";
+                    return;
+                }
+                secret = saved;
+            }
             var db = fresh ? await DbSession.CreateAsync(profile, ct) : await DbSession.OpenAsync(profile, secret, ct);
             if (testing || ct.IsCancellationRequested)
             {
@@ -236,6 +262,7 @@ internal sealed class ConnectionDialog : Window
                 if (!ct.IsCancellationRequested) status.Text = "连接成功。";
                 return;
             }
+            if (profile.SavePassword) pendingSecret = secret;
             Close(db);
         }
         catch (Exception e)

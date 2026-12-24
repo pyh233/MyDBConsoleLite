@@ -1,8 +1,8 @@
 import AppKit
 
 enum TableDesigner {
-    static func present(_ kind: DBKind, schema: String, completion: @escaping (String) -> Void) {
-        let dialog = TableDialog(kind: kind, schema: schema)
+    static func present(_ session: Session, schema: String, completion: @escaping (String) -> Void) {
+        let dialog = TableDialog(session: session, schema: schema)
         if let script = dialog.run() { completion(script) }
     }
 }
@@ -15,7 +15,7 @@ private struct ColumnDraft {
     var generated: Bool
     var unique: Bool
 
-    static func createTable(_ kind: DBKind, schema: String, name: String, columns: [Self]) throws -> String {
+    static func createTable(_ kind: DBKind, schema: String, name: String, columns: [Self], suffix: String) throws -> String {
         guard !name.isEmpty else { throw DBError("请填写表名。") }
         guard !columns.isEmpty else { throw DBError("请至少添加一个字段。") }
         let keys = columns.filter(\.primary)
@@ -45,7 +45,6 @@ private struct ColumnDraft {
             definitions.append("PRIMARY KEY (" + keys.map { kind.id($0.name) }.joined(separator: ", ") + ")")
         }
         let target = (schema.isEmpty ? "" : kind.id(schema) + ".") + kind.id(name)
-        let suffix = kind == .mysql ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" : ""
         return "CREATE TABLE " + target + " (\n    " + definitions.joined(separator: ",\n    ") + "\n)" + suffix + ";"
     }
 }
@@ -119,7 +118,8 @@ private final class FieldListView: NSView {
 }
 
 private final class TableDialog: NSObject, NSWindowDelegate {
-    let kind: DBKind
+    let session: Session
+    var kind: DBKind { session.profile.kind }
     let schema: String
     let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 714, height: 506),
                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -130,8 +130,17 @@ private final class TableDialog: NSObject, NSWindowDelegate {
     var fields: [FieldRow] = []
     var script: String?
 
-    init(kind: DBKind, schema: String) {
-        self.kind = kind
+    private var options = MySQLTableOptions()
+    private let engine = popup(["默认"])
+    private let charset = popup(["默认"])
+    private let collation = popup(["默认"])
+    private let optionStatus = textLabel("正在读取数据库选项…", 12, Ink.sub)
+    private lazy var retry = button("重试", "arrow.clockwise", Ink.blue) { [weak self] in
+        self?.loadOptions()
+    }
+
+    init(session: Session, schema: String) {
+        self.session = session
         self.schema = schema
     }
 
@@ -140,12 +149,19 @@ private final class TableDialog: NSObject, NSWindowDelegate {
         panel.appearance = NSAppearance(named: .aqua)
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        let subtitle = kind.rawValue + (schema.isEmpty ? "" : "  /  " + schema)
+        let subtitle = kind.rawValue + (schema.isEmpty ? "" : "  ·  " + schema)
         let top = row([icon("tablecells.badge.ellipsis", Ink.blue, 20), textLabel("设计数据表", 18, Ink.dark, .semibold),
                        space(), textLabel(subtitle, 12, Ink.sub).flex()], 10)
         let name = row([textLabel("表名", 13, Ink.dark, .medium), table], 15)
         let add = button("添加字段", "plus", Ink.blue) { [weak self] in self?.addField() }
-        let head = row([textLabel("字段", 13, Ink.dark, .semibold), space(), add])
+        var sections: [NSView] = [top, name]
+        var fieldActions: [NSView] = [textLabel("字段", 13, Ink.dark, .semibold), space()]
+        if kind == .mysql {
+            sections.append(optionRow())
+            fieldActions += [optionStatus, retry, space()]
+            loadOptions()
+        }
+        let head = row(fieldActions + [add])
         let titles = ["字段名", "数据类型", "主键", "可空", "自增", "唯一"]
         let headers: [NSView] = titles.enumerated().map { index, title in
             let t = textLabel(title, 12, Ink.sub, .medium)
@@ -167,8 +183,8 @@ private final class TableDialog: NSObject, NSWindowDelegate {
         cancel.keyEquivalent = "\u{1b}"
         panel.defaultButtonCell = create.cell as? NSButtonCell
         let bottom = row([hint.flex(), space(), cancel, create])
-        let inner = column([top, name, head, grid, bottom], 12)
-        panel.contentView?.fill(inner, pad: 20)
+        let inner = column(sections + [head, grid, bottom], 12)
+        panel.contentView?.bg(.white).fill(inner, pad: 20)
         panel.contentView?.layoutSubtreeIfNeeded()
         addField(key: true)
         panel.initialFirstResponder = table
@@ -176,6 +192,94 @@ private final class TableDialog: NSObject, NSWindowDelegate {
         NSApp.runModal(for: panel)
         panel.orderOut(nil)
         return script
+    }
+
+    private func optionRow() -> NSView {
+        func label(_ title: String, _ control: NSPopUpButton) -> NSTextField {
+            control.setAccessibilityLabel(title)
+            control.cell?.lineBreakMode = .byTruncatingTail
+            control.target = self
+            control.action = #selector(changeOption(_:))
+            return textLabel(title, 13, Ink.dark, .medium)
+        }
+        return row([label("引擎", engine), engine.width(130), separator(),
+                    label("字符集", charset), charset.width(124), separator(),
+                    label("排序规则", collation), collation.flex()], 9).height(26)
+    }
+
+    // Keep the display label for inheritance separate from the actual SQL value.
+    private func selection(_ menu: NSPopUpButton) -> String? {
+        menu.indexOfSelectedItem > 0 ? menu.titleOfSelectedItem : nil
+    }
+
+    private func fillMenu(_ menu: NSPopUpButton, _ values: [String], _ defaultValue: String?, keeping choice: String? = nil) {
+        menu.removeAllItems()
+        menu.addItem(withTitle: defaultValue.map { "默认（" + $0 + "）" } ?? "默认")
+        menu.addItems(withTitles: values)
+        if let choice, values.contains(choice) { menu.selectItem(withTitle: choice) }
+        else { menu.selectItem(at: 0) }
+        menu.isEnabled = !values.isEmpty
+        menu.toolTip = menu.titleOfSelectedItem
+    }
+
+    private func loadOptions() {
+        let schema = self.schema
+        let oldEngine = selection(engine), oldCharset = selection(charset), oldRule = selection(collation)
+        for menu in [engine, charset, collation] { menu.isEnabled = false }
+        optionStatus.stringValue = "正在读取数据库选项…"
+        optionStatus.textColor = Ink.sub
+        optionStatus.toolTip = nil
+        retry.isHidden = true
+        session.submit({ MySQLTableOptions.load($0, schema: schema) },
+                       completionModes: [.modalPanel, .common]) { [weak self] result in
+            guard let self else { return }
+            do {
+                self.options = try result.get()
+                self.fillMenu(self.engine, self.options.engines, self.options.defaultEngine, keeping: oldEngine)
+                self.fillMenu(self.charset, self.options.charsets, self.options.databaseCharset, keeping: oldCharset)
+                self.updateCollations(keeping: oldRule)
+                self.updateStatus()
+            } catch {
+                self.optionStatus.stringValue = "无法读取表选项，可使用默认值"
+                self.optionStatus.toolTip = error.localizedDescription
+                self.retry.isHidden = false
+            }
+        }
+    }
+
+    private func updateCollations(keeping choice: String? = nil) {
+        let explicit = selection(charset)
+        let key = explicit ?? options.databaseCharset ?? ""
+        let preferred = explicit == nil ? options.databaseCollation : options.charsetDefaults[key]
+        fillMenu(collation, options.collations[key] ?? [], preferred, keeping: choice)
+        if !collation.isEnabled { collation.toolTip = "请先选择字符集" }
+    }
+
+    @objc private func changeOption(_ sender: NSPopUpButton) {
+        sender.toolTip = sender.titleOfSelectedItem
+        if sender === charset { updateCollations() }
+        updateStatus()
+    }
+
+    private func updateStatus() {
+        retry.isHidden = options.errors.isEmpty
+        optionStatus.toolTip = options.errors.isEmpty ? nil : options.errors.joined(separator: "\n")
+        optionStatus.textColor = Ink.amber
+        if !options.errors.isEmpty {
+            optionStatus.stringValue = "部分选项读取失败，悬停查看详情"
+        } else if selection(engine)?.uppercased() == "BLACKHOLE" {
+            optionStatus.stringValue = "BLACKHOLE 不保留写入的数据"
+        } else if selection(engine)?.uppercased() == "MEMORY" {
+            optionStatus.stringValue = "MEMORY 的数据在服务器重启后清空"
+        } else {
+            optionStatus.textColor = Ink.sub
+            optionStatus.stringValue = "更改字符集可切换排序规则"
+        }
+    }
+
+    private func tableSuffix() throws -> String {
+        guard kind == .mysql else { return "" }
+        return try options.suffix(engine: selection(engine), charset: selection(charset), collation: selection(collation))
     }
 
     private func addField(key: Bool = false) {
@@ -206,7 +310,8 @@ private final class TableDialog: NSObject, NSWindowDelegate {
         panel.makeFirstResponder(nil)
         do {
             script = try ColumnDraft.createTable(kind, schema: schema,
-                       name: table.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), columns: fields.map(\.draft))
+                       name: table.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), columns: fields.map(\.draft),
+                       suffix: tableSuffix())
             NSApp.stopModal()
         } catch {
             hint.textColor = .systemRed

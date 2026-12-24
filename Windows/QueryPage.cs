@@ -11,7 +11,7 @@ internal sealed class QueryPage : UserControl
     private readonly CodeEditor editor = new() { Dock = DockStyle.Fill, AccessibleName = "SQL 编辑器" };
     private readonly ToolStripButton run = PageStyle.Button("▶  运行", "运行选中 SQL 或全文  Ctrl+Enter", PageStyle.Green);
     private readonly ToolStripButton stop = PageStyle.Button("■  停止", "取消当前查询  Esc", PageStyle.Red);
-    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV", PageStyle.Blue);
+    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV、JSON 或 SQL", PageStyle.Blue);
     private readonly ToolStripComboBox limit = PageStyle.Picker(100, Limits.Select(n => $"{n:N0} 行").ToArray());
     private readonly ToolStripComboBox selector = PageStyle.Picker(110);
     private readonly PageStyle.InfoLabel status = new() { ForeColor = PageStyle.Muted };
@@ -79,10 +79,28 @@ internal sealed class QueryPage : UserControl
         run.Click += async (_, _) => await RunAsync();
         stop.Click += (_, _) => Stop();
         stop.Enabled = false;
-        export.Click += (_, _) => GridTools.ExportCsv(grid);
+        export.Click += (_, _) => GridTools.Export(grid, session.Profile.Kind);
         export.Alignment = ToolStripItemAlignment.Right;
 
-        var bar = PageStyle.Bar(run, stop, new ToolStripSeparator(), limit, connection);
+        var explain = PageStyle.Button("解释", "查看查询执行计划，不执行分析", PageStyle.Blue);
+        explain.Click += async (_, _) => await RunAsync(true);
+        var format = PageStyle.Button("格式化", "排版选中的 SQL 或全文", PageStyle.Blue);
+        format.Click += (_, _) =>
+        {
+            if (editor.IsComposing) return;
+            try
+            {
+                bool selected = editor.SelectionLength > 0;
+                int start = editor.SelectionStart;
+                string formatted = SqlTools.Format(selected ? editor.SelectedText : editor.Text);
+                if (!selected) editor.SelectAll();
+                editor.SelectedText = formatted;
+                if (selected) editor.Select(start, formatted.Length);
+                editor.Focus();
+            }
+            catch (Exception e) { SetStatus(e.Message, PageStyle.Red); }
+        };
+        var bar = PageStyle.Bar(run, stop, explain, format, new ToolStripSeparator(), limit, connection);
         var resultsBar = PageStyle.Bar(selector, export, status);
         resultsBar.BackColor = PageStyle.Light;
         var split = new SplitContainer
@@ -129,10 +147,15 @@ internal sealed class QueryPage : UserControl
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
-    public async Task RunAsync()
+    public async Task RunAsync(bool explain = false)
     {
         if (current != null || Disposing || IsDisposed) return;
         string sql = editor.SelectionLength > 0 ? editor.SelectedText : Sql;
+        if (explain)
+        {
+            try { sql = SqlTools.Explain(session.Profile.Kind, sql); }
+            catch (Exception e) { SetStatus(e.Message, PageStyle.Red); return; }
+        }
         var check = CodeEditor.Inspect(sql, session.Profile.Kind);
         if (!check.HasStatement)
         {

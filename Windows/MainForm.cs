@@ -89,15 +89,19 @@ internal sealed partial class MainForm : Form
             ActionButton("保存", "保存查询  Ctrl+S", () => SaveActive(false)),
             ActionButton("另存为", "另存为 SQL 文件  Ctrl+Shift+S", () => SaveActive(true)),
             new ToolStripSeparator(),
+            ActionButton("新建表", "设计数据表并生成 SQL", () => _ = Guard(() => DesignAsync(null)), PageStyle.Green),
+            ActionButton("设计表", "修改选中表的字段并预览 SQL", () => _ = Guard(DesignSelectedAsync)),
             ActionButton("表", "当前库的表", () => Browse("表")),
             ActionButton("视图", "当前库的视图", () => Browse("视图")),
             ActionButton("查询", "已保存的查询", () => Browse("查询")),
             new ToolStripSeparator(),
+            ActionButton("历史", "查看当前连接内的成功查询", ShowHistory),
             ActionButton("刷新", "刷新当前页或对象树  F5", () => _ = Guard(RefreshAsync)),
-            ActionButton("关闭页", "关闭当前标签页  Ctrl+W", () => ClosePage(Active), PageStyle.Muted), view);
+            ActionButton("关闭页", "关闭当前标签页  Ctrl+W", () => ClosePage(Active), PageStyle.Muted),
+            ActionButton("检查更新", "检查 GitHub 发布的新版本", () => _ = Guard(CheckUpdatesAsync)), view);
         bar.Padding = new Padding(8, 8, 8, 8);
         var footer = new StatusStrip { BackColor = PageStyle.Light, ForeColor = PageStyle.Muted, SizingGrip = false };
-        footer.Items.AddRange([status, new ToolStripStatusLabel("MyDBConsole Lite   0.3.0")]);
+        footer.Items.AddRange([status, new ToolStripStatusLabel("MyDBConsole Lite   0.4.0")]);
         Controls.AddRange([sidebar, bar, footer]);
         ConfigureTree();
         tabs.Click += (_, _) => ActivatedPage();

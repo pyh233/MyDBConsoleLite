@@ -135,6 +135,7 @@ internal sealed partial class DbSession : IAsyncDisposable
                     SELECT o.order_no, c.name, c.city, o.status, o.amount, o.created_at
                     FROM orders o JOIN customers c ON c.id=o.customer_id;
                 """, 1, ct).ConfigureAwait(false);
+            db.history.Clear();
             return db;
         }
         catch
@@ -211,6 +212,9 @@ internal sealed partial class DbSession : IAsyncDisposable
 
     public string Qualified(DbObject obj) => Quote(obj.Schema) + "." + Quote(obj.Name);
 
+    private readonly List<HistoryItem> history = [];
+    public IReadOnlyList<HistoryItem> History { get { lock (history) return history.ToArray(); } }
+
     public Task<List<DbResult>> QueryAsync(string schema, string sql, int limit, CancellationToken ct)
         => RunAsync(async token =>
         {
@@ -226,15 +230,24 @@ internal sealed partial class DbSession : IAsyncDisposable
                     !statement.Equals("ABORT", StringComparison.OrdinalIgnoreCase))
                     await ExecuteAsync("SET search_path TO " + Quote(schema), token);
             }
-            return await ReadAsync(sql, limit, false, token);
+            var results = await ReadAsync(sql, limit, false, token);
+            // Keep successful queries in this session only. Never save SQL or connection details to disk.
+            if (sql.Length <= 65_536)
+                lock (history)
+                {
+                    history.Insert(0, new HistoryItem(sql, schema, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+                    if (history.Count > 100) history.RemoveAt(history.Count - 1);
+                }
+            return results;
         }, ct);
 
-    public Task<DbResult> PageAsync(DbObject obj, int offset, int limit, CancellationToken ct)
+    public Task<DbResult> PageAsync(DbObject obj, int offset, int limit, CancellationToken ct, string filter = "")
         => RunAsync(async token =>
         {
-            string sql = $"SELECT * FROM {Qualified(obj)} LIMIT @take OFFSET @skip";
+            string sql = $"SELECT * FROM {Qualified(obj)}{SqlTools.Where(filter)} LIMIT @take OFFSET @skip";
             var results = await ReadAsync(sql, limit, true, token,
                 ("@take", Math.Clamp(limit, 1, MaxRows) + 1), ("@skip", Math.Max(0, offset)));
+            results[0].Data.ExtendedProperties["Source"] = obj;
             return results[0];
         }, ct);
 
@@ -244,8 +257,13 @@ internal sealed partial class DbSession : IAsyncDisposable
 
     private async Task<List<DbResult>> ReadAsync(string sql, int limit, bool page, CancellationToken ct,
         params (string Name, object Value)[] parameters)
+        => await ReadAsync(sql, limit, page, ct, null, parameters);
+
+    private async Task<List<DbResult>> ReadAsync(string sql, int limit, bool page, CancellationToken ct,
+        DbTransaction? transaction, params (string Name, object Value)[] parameters)
     {
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = sql;
         if (connection is not SqliteConnection) cmd.CommandTimeout = 120;
         // 让 PostgreSQL 格式化任意精度数值、数组及扩展类型。
@@ -254,6 +272,8 @@ internal sealed partial class DbSession : IAsyncDisposable
         {
             var parameter = cmd.CreateParameter();
             parameter.ParameterName = name;
+            if (transaction != null && parameter is NpgsqlParameter pgParam)
+                pgParam.NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Unknown;
             parameter.Value = value;
             cmd.Parameters.Add(parameter);
         }
@@ -296,6 +316,8 @@ internal sealed partial class DbSession : IAsyncDisposable
                 for (int i = 0; i < values.Length; i++)
                 {
                     if (reader.IsDBNull(i)) { values[i] = DBNull.Value; remaining -= 8; continue; }
+                    if (reader.GetFieldType(i) == typeof(byte[]))
+                        table.Columns[i].ExtendedProperties["Binary"] = true;
                     var text = FieldText(reader, i, ref largeField);
                     if (!page && text.Length * 2 > remaining) { remaining = 0; more = true; break; }
                     if (page && text.Length > 128 && text.Length * 2 > rowBudget)
@@ -314,6 +336,7 @@ internal sealed partial class DbSession : IAsyncDisposable
             }
             string message = page ? "" : $"{table.Rows.Count:N0} 行";
             if (!page && more) message += remaining <= 0 ? "，结果达到 32 MB 显示上限" : "，还有更多记录";
+            if (largeField) table.ExtendedProperties["Omitted"] = true;
             if (largeField) message += page ? "过大字段已省略" : "，过大字段已省略";
             results.Add(new DbResult(table, message, more || (!page && largeField)));
         } while (await reader.NextResultAsync(ct));
@@ -342,6 +365,7 @@ internal sealed partial class DbSession : IAsyncDisposable
         }
         string text = reader.GetValue(i) switch
         {
+            bool value => value ? "1" : "0",
             byte[] data => "0x" + Convert.ToHexString(data),
             DateTime date => date.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
             MySqlDateTime date when date.IsValidDateTime =>

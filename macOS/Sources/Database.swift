@@ -161,7 +161,8 @@ final class Session {
         }
     }
     @discardableResult
-    func submit<T>(_ job: @escaping (SQLConnection) throws -> T, then: @escaping (Result<T, Error>) -> Void) -> UUID {
+    func submit<T>(_ job: @escaping (SQLConnection) throws -> T, completionModes: [RunLoop.Mode]? = nil,
+                   then: @escaping (Result<T, Error>) -> Void) -> UUID {
         let token = UUID()
         queue.async {
             let result = Result { () -> T in
@@ -174,7 +175,12 @@ final class Session {
                 guard let db, !stop else { throw DBError("操作已取消") }
                 return try job(db)
             }
-            DispatchQueue.main.async { then(result) }
+            // Modal windows can run a nested event loop while the main dispatch queue is busy.
+            if let completionModes {
+                RunLoop.main.perform(inModes: completionModes) { then(result) }
+            } else {
+                DispatchQueue.main.async { then(result) }
+            }
         }
         return token
     }

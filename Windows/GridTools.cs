@@ -1,6 +1,4 @@
 using System.Data;
-using System.Globalization;
-using System.Text;
 
 namespace MyDBConsoleLite;
 
@@ -236,35 +234,36 @@ internal static class GridTools
             "BIGINT" or "TINYINT" or "SMALLINT" or "MEDIUMINT" or "FLOAT" or "FLOAT4" or "FLOAT8" or
             "DECIMAL" or "REAL" or "MONEY" or "NUMERIC" or "DOUBLE" or "NUMBER" or "SERIAL" or "BIGSERIAL";
 
-    public static void ExportCsv(DataGridView grid)
+    public static void Export(DataGridView grid, DbKind kind, DbObject? table = null, DataTable? fields = null)
     {
-        if (grid.IsDisposed || grid.ColumnCount == 0) return;
+        if (grid.IsDisposed || grid.DataSource is not DataTable data || data.Columns.Count == 0) return;
         using var dialog = new SaveFileDialog
         {
-            Title = "导出当前表格", Filter = "CSV 文件 (*.csv)|*.csv", FileName = "查询结果.csv",
-            DefaultExt = "csv", AddExtension = true, OverwritePrompt = true
+            Title = "导出当前表格", Filter = "CSV 表格（防止公式执行）|*.csv|JSON 文件|*.json|SQL 插入语句|*.sql|CSV 数据交换（原始值）|*.csv", FileName = "查询结果",
+            AddExtension = true, OverwritePrompt = true
         };
         if (dialog.ShowDialog(grid) != DialogResult.OK || grid.IsDisposed) return;
+        if (dialog.FilterIndex == 4 && MessageBox.Show(grid,
+            "原始 CSV 保留全部文本，表格软件可能将部分内容当作公式执行。仅用于数据库交换，继续导出吗？",
+            "导出原始 CSV", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        string file = dialog.FileName;
+        string temporary = Path.Combine(Path.GetDirectoryName(file)!, Path.GetRandomFileName());
         try
         {
-            var columns = grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Visible)
-                .OrderBy(c => c.DisplayIndex).ToArray();
-            using var writer = new StreamWriter(dialog.FileName, false, new UTF8Encoding(true));
-            writer.WriteLine(string.Join(",", columns.Select(c => Csv(c.HeaderText))));
-            foreach (DataGridViewRow row in grid.Rows)
-                if (row.Visible && !row.IsNewRow)
-                    writer.WriteLine(string.Join(",", columns.Select(c => Csv(row.Cells[c.Index].Value))));
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                switch (dialog.FilterIndex)
+                {
+                    case 2: Transfer.WriteJson(stream, data); break;
+                    case 3: Transfer.WriteSql(stream, data, kind, table, fields); break;
+                    default: Transfer.WriteCsv(stream, data, dialog.FilterIndex == 1); break;
+                }
+            File.Move(temporary, file, true);
         }
         catch (Exception error)
         {
+            try { File.Delete(temporary); } catch (IOException) { }
             MessageBox.Show(grid, error.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
-    }
-
-    private static string Csv(object? value)
-    {
-        if (value is null or DBNull) return "";
-        string text = Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
-        return "\"" + text.Replace("\"", "\"\"") + "\"";
     }
 }

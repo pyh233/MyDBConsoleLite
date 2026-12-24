@@ -2,6 +2,7 @@
 # Usage: Linux/package.sh [x64] after dotnet publish -r linux-x64 --self-contained.
 set -eu
 cd "$(dirname "$0")/.."
+python3 Shared/notices.py .build/linux-publish-x64
 python3 - "$@" <<'PY'
 import io
 import shlex

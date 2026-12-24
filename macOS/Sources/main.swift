@@ -25,6 +25,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
         }
         let app = submenu("MyDBConsole Lite")
         app.option("关于 MyDBConsole Lite"){ NSApp.orderFrontStandardAboutPanel(nil) }
+        app.option("检查更新…"){ Task { @MainActor in Updates.check() } }
         app.split(); app.option("隐藏 MyDBConsole Lite",key:"h"){ NSApp.hide(nil) }
         app.option("退出 MyDBConsole Lite",key:"q"){ NSApp.terminate(nil) }
         let file = submenu("文件")

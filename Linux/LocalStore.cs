@@ -12,13 +12,15 @@ internal sealed class LocalStore
 
     private sealed record Workspace(List<Profile> Entries, List<SavedQuery> Queries);
 
-    // Linux 不使用 Windows 的保存密码选项，也不从配置中加载该标志。
+    // 仅保留是否使用密钥环的标记。
     private static readonly JsonSerializerOptions Json = new()
     {
         TypeInfoResolver = new DefaultJsonTypeInfoResolver().WithAddedModifier(info =>
         {
-            if (info.Type == typeof(Profile))
-                info.Properties.Remove(info.Properties.Single(x => x.Name == nameof(Profile.SavePassword)));
+            if (info.Type != typeof(Profile)) return;
+            var flag = info.Properties.Single(x => x.Name == nameof(Profile.SavePassword));
+            flag.Name = "UseKeyring";
+            flag.ShouldSerialize = (_, value) => value is true;
         })
     };
 
@@ -51,7 +53,10 @@ internal sealed class LocalStore
 
     public void Save(Profile profile) => Commit(state with
     {
-        Entries = [.. Entries.Where(x => x.Id != profile.Id), profile with { SavePassword = false }]
+        Entries = [.. Entries.Where(x => x.Id != profile.Id), profile with
+        {
+            SavePassword = profile.SavePassword && profile.Kind != DbKind.SQLite && SecretStore.Available
+        }]
     });
 
     public void Remove(Guid id) => Commit(new(
