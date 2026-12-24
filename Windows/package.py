@@ -59,7 +59,10 @@ with TemporaryDirectory(dir=".build", prefix="win-package.") as folder:
     for action, lines in (("install", install), ("uninstall", uninstall), ("folders", folders)):
         (stage / f"{action}.nsh").write_text("\n".join(lines) + "\n", encoding="utf-8")
     options = ["NOCD", "WX", "INPUTCHARSET", "UTF8", f"DVERSION={version}",
-               f"DARCH={arch}", f"DSTAGE={stage}", f"DOUTPUT={setup}"]
+               f"DARCH={arch}", f"DOUTPUT={setup}"]
+    # NSIS on Windows rejects mixed separators in !include arguments.
+    for name in ("folders", "install", "uninstall"):
+        options.append(f"D{name.upper()}_SCRIPT={stage / (name + '.nsh')}")
     if os.getenv("WIN_SIGN_SHA1"):
         options.append("DSIGN_UNINSTALLER")
     flag = "/" if os.name == "nt" else "-"

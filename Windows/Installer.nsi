@@ -75,7 +75,7 @@ LangString InvalidPath ${LANG_SIMPCHINESE} "无法验证安装目录，请在原
     MessageBox MB_OK|MB_ICONSTOP "$(InvalidPath)" /SD IDOK
     Abort
   ${EndIf}
-  !include "${STAGE}/folders.nsh"
+  !include "${FOLDERS_SCRIPT}"
   retry:
   IfFileExists "$INSTDIR\${EXE}" 0 done
   System::Call 'kernel32::CreateFileW(w "$INSTDIR\${EXE}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
@@ -115,7 +115,7 @@ Function un.onInit
 FunctionEnd
 
 Section
-  !include "${STAGE}/install.nsh"
+  !include "${INSTALL_SCRIPT}"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
@@ -136,7 +136,7 @@ SectionEnd
 Section "Uninstall"
   ; Only remove published files and empty folders. Keep all user data.
   SetOutPath "$TEMP"
-  !include "${STAGE}/uninstall.nsh"
+  !include "${UNINSTALL_SCRIPT}"
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
   Delete "$INSTDIR\Uninstall.exe"
