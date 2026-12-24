@@ -12,7 +12,14 @@ internal sealed partial class MainForm
         internal Target Target;
         internal string Title;
         internal string? FilePath;
-        internal int Revision;
+        internal CancellationTokenSource? ReadingList;
+        internal long LastUse;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _ = ReadingList?.CancelAsync();
+            base.Dispose(disposing);
+        }
 
         internal Page(DbSession db, Target target, string title, Control body)
         {
@@ -50,14 +57,47 @@ internal sealed partial class MainForm
         Present(page);
     }
 
+    private long usage;
+
     private void ActivatedPage()
     {
         welcome.Visible = Active == null;
+        if (Active is { } page) page.LastUse = ++usage;
         FocusTarget(Active?.Selection() ?? tree.SelectedNode?.Tag as Target);
+        TrimTableCache();
+    }
+
+    private void TrimTableCache()
+    {
+        if (closing.IsCancellationRequested || Disposing || IsDisposed) return;
+        var pages = AllPages.Where(p => !p.IsDisposed && !p.Disposing).ToArray();
+        long total = pages.Sum(p => p.Body switch
+        {
+            QueryPage query => query.ResultBytes,
+            TablePage table => table.ResultBytes,
+            DataGridView grid => ResultMemory.Estimate(grid.DataSource as DataTable),
+            _ => 0L
+        });
+        if (total <= ResultMemory.CacheBudget) return;
+        // Only hidden table pages are reclaimable. Detached windows and SQL results
+        // can hold state that must not be discarded or automatically executed again.
+        foreach (var page in pages.Where(p => p.Body is TablePage && p != Active && !detached.ContainsKey(p))
+                     .OrderBy(p => p.LastUse))
+        {
+            var table = (TablePage)page.Body;
+            long bytes = table.ResultBytes;
+            if (bytes > 0 && table.ReleaseCachedPage()) total -= bytes;
+            if (total <= ResultMemory.CacheBudget) break;
+        }
     }
 
     private bool CanClose(Page[] pages)
     {
+        if (pages.Any(p => p.Body is TablePage { IsExporting: true } or QueryPage { IsExporting: true }))
+        {
+            Warn("请先等待导出完成，或在导出窗口中取消操作。");
+            return false;
+        }
         if (pages.FirstOrDefault(p => p.Body is TablePage { IsWriting: true }) is { } writing)
         {
             Present(writing);
@@ -127,6 +167,13 @@ internal sealed partial class MainForm
         var editor = new QueryPage(db, schema, sql);
         var page = new Page(db, new Target(db.Profile.Id, schema, "查询", Query: savedName),
             title ?? $"查询 {++queryIndex}", editor) { FilePath = path };
+        editor.ResultsLoaded += TrimTableCache;
+        // Tree selection can change independently of an open editor. On focus or
+        // execution show the editor's bound target; never retarget SQL from the tree.
+        editor.TargetActivated += () =>
+        {
+            if (!page.IsDisposed && page == Active) FocusTarget(page.Target);
+        };
         AddPage(page);
         editor.Select();
         return editor;
@@ -143,7 +190,18 @@ internal sealed partial class MainForm
 
     private void OpenFile(DbSession db, string schema, string path)
     {
-        if (FileTab(path) is { } page) { Present(page); return; }
+        if (FileTab(path) is { } page)
+        {
+            if (page.Db == db && page.Target.Schema == schema) { Present(page); return; }
+            string prompt = $"此文件已在 {page.Db.Profile.Name} / {page.Target.Schema} 打开。\n\n" +
+                $"要在 {db.Profile.Name} / {schema} 中打开磁盘上的副本吗？原选项卡未保存的修改将留在原处。";
+            if (MessageBox.Show(this, prompt, "打开到其他数据库", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            // Keep one file writer. A new target gets its own unsaved editor, never the old session.
+            string copy = File.ReadAllText(path, new UTF8Encoding(false, true));
+            AddQuery(db, schema, copy, Path.GetFileName(path) + " · 副本").Dirty = true;
+            return;
+        }
         string text = File.ReadAllText(path, new UTF8Encoding(false, true));
         AddQuery(db, schema, text, Path.GetFileName(path), path: path);
     }
@@ -255,6 +313,7 @@ internal sealed partial class MainForm
             p.Target.Id == t.Id && p.Target.Schema == t.Schema && p.Target.Object?.Name == t.Object.Name);
         if (existing != null) { Present(existing); return; }
         var body = new TablePage(db, t.Object);
+        body.DataLoaded += TrimTableCache;
         AddPage(new Page(db, t, t.Object.Name, body));
         await body.ReloadAsync();
     }
@@ -286,10 +345,18 @@ internal sealed partial class MainForm
 
     private async Task RefreshListAsync(Page page)
     {
-        int version = ++page.Revision;
+        if (page.IsDisposed || page.Disposing || page.ReadingList != null) return;
+        using var read = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        page.ReadingList = read;
+        try { await ReadListAsync(page, read.Token); }
+        finally { page.ReadingList = null; }
+    }
+
+    private async Task ReadListAsync(Page page, CancellationToken token)
+    {
         var t = page.Target;
         DataTable data;
-        if (t.Group == "表") data = await page.Db.ObjectListAsync(t.Schema, closing.Token);
+        if (t.Group == "表") data = await page.Db.ObjectListAsync(t.Schema, token);
         else
         {
             data = new DataTable();
@@ -297,7 +364,7 @@ internal sealed partial class MainForm
             {
                 data.Columns.Add("名称");
                 data.Columns.Add("注释");
-                foreach (var obj in await page.Db.ObjectsAsync(t.Schema, closing.Token))
+                foreach (var obj in await page.Db.ObjectsAsync(t.Schema, token))
                     if (obj.IsView) data.Rows.Add(obj.Name, obj.Comment);
             }
             else
@@ -307,8 +374,9 @@ internal sealed partial class MainForm
                 foreach (var q in Saved(t)) data.Rows.Add(q.Name, q.Sql);
             }
         }
-        if (page.IsDisposed || closing.IsCancellationRequested || version != page.Revision) return;
+        if (page.IsDisposed || page.Disposing || token.IsCancellationRequested) return;
         GridTools.Bind((DataGridView)page.Body, data);
+        if (Active != page) TrimTableCache();
         if (Active == page)
         {
             ActivatedPage();
@@ -322,8 +390,12 @@ internal sealed partial class MainForm
 
     private async Task RefreshAsync()
     {
-        if (Active?.Body is TablePage table) await table.ReloadAsync();
-        else if (Active is { Body: DataGridView } page) await RefreshListAsync(page);
-        if (current is { } target) await RefreshSchemaAsync(target);
+        var target = current;
+        var page = Active;
+        if (page?.ReadingList != null) return;
+        if (page?.Body is TablePage table) await table.ReloadAsync();
+        else if (page?.Body is DataGridView) await RefreshListAsync(page);
+        if (target != null && current == target && page == Active && page?.IsDisposed != true)
+            await RefreshSchemaAsync(target);
     }
 }

@@ -43,6 +43,7 @@ internal sealed partial class DbSession
 
     public async Task<Designer> DesignerAsync(string schema, DbObject? table, CancellationToken ct)
     {
+        CheckCatalog(schema);
         if (table?.IsView == true || table != null && schema != table.Schema)
             throw new ArgumentException("请选择当前数据库中的表。");
         if (schema.Length == 0) throw new ArgumentException("请先选择数据库。");

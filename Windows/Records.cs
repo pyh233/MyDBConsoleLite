@@ -50,14 +50,14 @@ internal sealed partial class TablePage
         if (filter.Owner != null) filter.Owner.Visible = tab == Tab.Data;
         filter.Enabled = apply.Enabled = clear.Enabled = tab == Tab.Data && loading == null;
         insert.Enabled = import.Enabled = !obj.IsView && !session.Profile.ReadOnly && tab == Tab.Data && CurrentGrid != null;
-        duplicate.Enabled = insert.Enabled && grid.SelectedRows.Count <= 1 && grid.SelectedCells.Count > 0 &&
-            SelectedRow != null && SelectedRow.Table.ExtendedProperties["Omitted"] is not true;
+        duplicate.Enabled = insert.Enabled && grid.SelectedRows.Count <= 1 &&
+            grid.GetCellCount(DataGridViewElementStates.Selected) > 0 && SelectedRow is { } row && !DbSession.RowOmitted(row);
         edit.Enabled = delete.Enabled = duplicate.Enabled && fields?.AsEnumerable().Any(row => row[3] is "PRI" or "是") == true;
     }
 
     private async Task WriteAsync(ToolStripButton action)
     {
-        if (loading != null || !action.Enabled || session.Profile.ReadOnly || obj.IsView || tab != Tab.Data) return;
+        if (loading != null || IsExporting || !action.Enabled || session.Profile.ReadOnly || obj.IsView || tab != Tab.Data) return;
         var selected = action == insert || action == import ? null : SelectedRow;
         if (selected == null && action != insert && action != import) return;
         using var source = new CancellationTokenSource();

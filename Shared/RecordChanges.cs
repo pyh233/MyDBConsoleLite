@@ -25,6 +25,7 @@ internal sealed partial class DbSession
 
     private void EnsureWritable(DbObject obj)
     {
+        CheckCatalog(obj.Schema);
         if (Profile.ReadOnly || obj.IsView) throw new InvalidOperationException("只读连接和视图不能修改数据。");
     }
 
@@ -33,7 +34,7 @@ internal sealed partial class DbSession
         {
             EnsureWritable(obj);
             if (original != null && (!obj.Equals(original.Table.ExtendedProperties["Source"]) ||
-                original.Table.ExtendedProperties["Omitted"] is true))
+                RowOmitted(original)))
                 throw new InvalidOperationException("请选择同一张表中未省略字段的记录。");
             if (original == null && names == null || names is { Length: 0 } ||
                 names != null && (names.Any(string.IsNullOrEmpty) || names.Distinct().Count() != names.Length))

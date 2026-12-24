@@ -15,11 +15,12 @@ private enum ExportStyle: String {
         }
     }
 
-    func data(_ result: QueryResult, target: Relation?, kind: DBKind, generated: Set<String>) throws -> Data {
+    func write(_ result: QueryResult, target: Relation?, kind: DBKind, generated: Set<String>, to url: URL) throws {
+        let bytes: Data
         switch self {
-        case .spreadsheet: return Transfer.csv(result)
-        case .raw: return Transfer.csv(result, protectFormulas: false)
-        case .json: return try Transfer.json(result)
+        case .spreadsheet: bytes = Transfer.csv(result)
+        case .raw: bytes = Transfer.csv(result, protectFormulas: false)
+        case .json: return try Transfer.writeJSON(result, to: url)
         case .inserts:
             guard let target else { throw DBError("请从数据表导出 INSERT 语句。") }
             var source = result
@@ -29,8 +30,9 @@ private enum ExportStyle: String {
                 source.rows = result.rows.map { row in keep.map { row[$0] } }
             }
             let lines = try Transfer.inserts(source, table: target, kind: kind)
-            return Data((lines.joined(separator: "\n") + "\n").utf8)
+            bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
         }
+        try bytes.write(to: url, options: .atomic)
     }
 }
 
@@ -135,8 +137,7 @@ extension Console {
         status.stringValue = "正在导出 \(snapshot.rows.count) 行…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let bytes = try style.data(snapshot, target: table, kind: kind, generated: generated)
-                try bytes.write(to: url, options: .atomic)
+                try style.write(snapshot, target: table, kind: kind, generated: generated, to: url)
                 DispatchQueue.main.async { [weak self] in
                     self?.status.stringValue = "已导出 \(snapshot.rows.count) 行至 \(url.lastPathComponent)"
                 }

@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 
 namespace MyDBConsoleLite;
 
@@ -16,6 +18,9 @@ internal sealed partial class MainWindow : Window
     private readonly ComboBox profiles = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox schemas = new() { HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "选择数据库或架构" };
     private readonly TextBox search = new() { Watermark = "筛选名称或备注" };
+    private readonly DispatcherTimer searchDelay = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private static readonly FuncDataTemplate<string> nameTemplate = new((name, _) =>
+        new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis });
     private readonly ListBox items = new() { Background = Brushes.Transparent, BorderThickness = new Thickness(0) };
     private readonly TabControl tabs = new() { Background = Brushes.White };
     private readonly TextBlock status = PageUi.Label("选择连接以开始");
@@ -36,14 +41,17 @@ internal sealed partial class MainWindow : Window
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<Profile> saved = [];
     private sealed record Workspace(DbSession Session, string[] Schemas, int Schema, string Category,
-        string Filter, TabItem[] Tabs, int SelectedTab, DbObject? Inspected);
+        string Filter, TabItem[] Tabs, int SelectedTab, DbObject? Inspected, List<DbObject>? Catalog);
     private readonly Dictionary<Guid, Workspace> background = [];
+    private readonly Dictionary<TabItem, CancellationTokenSource> listLoads = [];
+    private CancellationTokenSource? catalogLoad;
     private bool updatingProfiles;
     private LocalStore? store;
     private DbSession? db;
     private List<DbObject> catalog = [];
+    private string? catalogSchema;
     private string category = "表";
-    private int revision, number;
+    private int number;
     private bool busy, switching, closed, confirmed, prompting;
     private string Schema => schemas.SelectedItem as string ?? "";
     private Profile? Selected => profiles.SelectedIndex > 0 && profiles.SelectedIndex <= saved.Count
@@ -137,7 +145,12 @@ internal sealed partial class MainWindow : Window
         {
             if (!switching) Run(LoadAsync);
         };
-        search.TextChanged += (_, _) => RenderItems();
+        search.TextChanged += (_, _) =>
+        {
+            searchDelay.Stop();
+            if (!closed) searchDelay.Start();
+        };
+        searchDelay.Tick += (_, _) => { searchDelay.Stop(); RenderItems(); };
         items.SelectionChanged += (_, _) =>
         {
             if (items.SelectedItem is ListBoxItem selected) Inspect(selected.Tag as DbObject);
@@ -149,6 +162,7 @@ internal sealed partial class MainWindow : Window
             if (switching || e.Source != tabs) return;
             welcome.IsVisible = tabs.Items.Count == 0;
             if (Active?.Tag is Document d && schemas.Items.Contains(d.Schema)) schemas.SelectedItem = d.Schema;
+            TrimResults();
             Inspect((Active?.Tag as Document)?.Table);
             UpdateActions();
         };
@@ -176,6 +190,7 @@ internal sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             closed = true;
+            searchDelay.Stop();
             lifetime.Cancel();
             inspector.Display(null, null);
             foreach (var tab in detached.Keys.ToArray()) CloseDetached(tab);
@@ -263,14 +278,17 @@ internal sealed partial class MainWindow : Window
         if (db != null)
             background.Add(db.Profile.Id, new Workspace(db, schemas.Items.OfType<string>().ToArray(),
                 schemas.SelectedIndex, category, search.Text ?? "", tabs.Items.OfType<TabItem>().ToArray(),
-                tabs.SelectedIndex, inspected));
+                tabs.SelectedIndex, inspected, catalogSchema == Schema ? catalog : null));
         db = null;
-        revision++;
+        catalogLoad?.Cancel();
         Inspect(null);
+        // Unfocus the last editor before the visual tree is removed.
+        if (tabs.ItemCount > 0) search.Focus();
         tabs.Items.Clear();
         schemas.ItemsSource = null;
         items.ItemsSource = null;
-        catalog.Clear();
+        catalog = [];
+        catalogSchema = null;
         category = "表";
         search.Text = "";
         welcome.IsVisible = true;
@@ -291,6 +309,12 @@ internal sealed partial class MainWindow : Window
                 schemas.SelectedIndex = workspace.Schema;
                 category = workspace.Category;
                 search.Text = workspace.Filter;
+                if (workspace.Catalog != null)
+                {
+                    catalog = workspace.Catalog;
+                    catalogSchema = Schema;
+                    RenderItems();
+                }
                 foreach (var tab in workspace.Tabs) tabs.Items.Add(tab);
                 tabs.SelectedIndex = workspace.SelectedTab;
                 welcome.IsVisible = tabs.ItemCount == 0;
@@ -299,6 +323,7 @@ internal sealed partial class MainWindow : Window
             status.Text = db == null ? "点「连接」打开所选数据库" : "请选择数据库或架构";
         }
         finally { switching = false; UpdateActions(); }
+        TrimResults();
         if (db != null) Run(LoadAsync);
     }
 
@@ -426,6 +451,7 @@ internal sealed partial class MainWindow : Window
             schemas.SelectedIndex = names.Count == 0 || db.Profile.Kind == DbKind.MySql &&
                 db.Profile.Database.Length == 0 && names.Count > 1 ? -1 : 0;
             switching = false;
+            TrimResults();
             if (Schema.Length == 0)
             {
                 status.Text = names.Count == 0 ? "当前连接没有可用的数据库或架构" : "请选择数据库后继续";
@@ -452,45 +478,90 @@ internal sealed partial class MainWindow : Window
 
     private async Task<bool> DisconnectAsync()
     {
-        if (busy || db == null) return false;
-        if (NeedsConfirmation() && !await ConfirmCloseAsync()) return false;
+        if (busy || db is not { } target) return false;
+        // A detached window may close while the confirmation is open. Pin the session
+        // first so returning a tab cannot redirect the disconnect to another profile.
         busy = true;
-        var old = db;
-        foreach (var tab in detached.Where(p => p.Value.Session == old).Select(p => p.Key).ToArray())
-            CloseDetached(tab);
-        db = null;
-        foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
-        switching = true;
-        HideWorkspace();
-        switching = false;
-        Profiles(old.Profile.Id);
-        status.Text = "已断开。选择其他连接或新建连接。";
         UpdateActions();
-        try { await old.DisposeAsync(); }
-        finally { busy = false; UpdateActions(); }
-        return true;
+        try
+        {
+            if (NeedsConfirmation() && !await ConfirmCloseAsync(target.Profile.Name)) return false;
+            if (closed || db != target) return false;
+            foreach (var tab in detached.Where(p => p.Value.Session == target).Select(p => p.Key).ToArray())
+                CloseDetached(tab);
+            db = null;
+            foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
+            switching = true;
+            HideWorkspace();
+            switching = false;
+            Profiles(target.Profile.Id);
+            status.Text = "已断开。选择其他连接或新建连接。";
+            await target.DisposeAsync();
+            return true;
+        }
+        finally { switching = busy = false; UpdateActions(); }
     }
 
-    private async Task LoadAsync()
+    private async Task<bool> LoadAsync()
     {
-        int current = ++revision;
-        catalog.Clear();
-        items.ItemsSource = null;
-        if (inspected?.Schema != Schema) Inspect(null);
+        catalogLoad?.Cancel();
+        var session = db;
+        string schema = Schema;
+        if (catalogSchema != schema)
+        {
+            catalog = [];
+            catalogSchema = null;
+            if (category is "查询" or "收藏夹") RenderItems();
+            else items.ItemsSource = null;
+        }
+        if (inspected?.Schema != schema) Inspect(null);
         UpdateActions();
-        if (db == null || Schema.Length == 0) return;
-        status.Text = "正在加载对象…";
-        var list = await db.ObjectsAsync(Schema, lifetime.Token);
-        if (current != revision || closed) return;
-        catalog = list;
-        RenderItems();
+        if (closed || session == null || schema.Length == 0) return false;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        catalogLoad = request;
+        status.Text = catalogSchema == schema ? "正在刷新对象…" : "正在加载对象…";
+        try
+        {
+            var list = await session.ObjectsAsync(schema, request.Token);
+            if (request.IsCancellationRequested || session != db || Schema != schema) return false;
+            catalog = list;
+            catalogSchema = schema;
+            RenderItems();
+            return true;
+        }
+        catch (Exception) when (request.IsCancellationRequested) { return false; }
+        finally { if (catalogLoad == request) catalogLoad = null; }
     }
 
     private IEnumerable<SavedQuery> Queries(string schema) =>
         store!.Queries.Where(q => q.Connection == db?.Profile.Id && q.Schema == schema);
 
+    private void NavigationContext(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not ListBoxItem { ContextMenu: null } row || db == null || !items.Items.Contains(row)) return;
+        if (row.Tag is DbObject { IsView: false } table && !db.Profile.ReadOnly)
+            row.ContextMenu = TableMenu(db, table);
+        else if (row.Tag is SavedQuery query)
+        {
+            var delete = new MenuItem { Header = "移除查询" };
+            delete.Click += (_, _) => Run(async () =>
+            {
+                if (!await Dialogs.ConfirmAsync(this, "移除查询", $"删除本机保存的查询「{query.Name}」？")) return;
+                if (closed || !store!.Queries.Contains(query)) return;
+                store.Remove(query);
+                RenderItems();
+            });
+            row.ContextMenu = new ContextMenu { Items = { delete } };
+        }
+        if (row.ContextMenu == null) return;
+        row.ContextRequested -= NavigationContext;
+        e.Handled = true;
+        row.ContextMenu.Open(row);
+    }
+
     private void RenderItems()
     {
+        searchDelay.Stop();
         if (category == "收藏夹") { RenderFavorites(); return; }
         if (db == null || Schema.Length == 0) { items.ItemsSource = null; return; }
         string filter = search.Text?.Trim() ?? "";
@@ -500,23 +571,12 @@ internal sealed partial class MainWindow : Window
         {
             var row = new ListBoxItem
             {
-                Content = new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis },
+                Content = name, ContentTemplate = nameTemplate,
                 Tag = target, Padding = new Thickness(12, 5), FontSize = 13
             };
             ToolTip.SetTip(row, tip == "" ? name : name + "\n" + tip);
-            if (target is DbObject { IsView: false } table && !db.Profile.ReadOnly)
-                row.ContextMenu = TableMenu(db, table);
-            if (target is SavedQuery query)
-            {
-                var delete = new MenuItem { Header = "移除查询" };
-                delete.Click += (_, _) => Run(async () =>
-                {
-                    if (!await Dialogs.ConfirmAsync(this, "移除查询", $"删除本机保存的查询「{query.Name}」？")) return;
-                    store!.Remove(query);
-                    RenderItems();
-                });
-                row.ContextMenu = new ContextMenu { Items = { delete } };
-            }
+            if (target is SavedQuery || target is DbObject { IsView: false } && !db.Profile.ReadOnly)
+                row.ContextRequested += NavigationContext;
             data.Add(row);
         }
         if (category == "查询")
@@ -563,7 +623,12 @@ internal sealed partial class MainWindow : Window
             title.Text = (body is QueryPage { Dirty: true } ? "● " : "") + current.Title;
             ToolTip.SetTip(title, $"{current.Schema}  /  {current.Title}");
         }
-        if (body is QueryPage query) query.DirtyChanged += UpdateTitle;
+        if (body is QueryPage query)
+        {
+            query.DirtyChanged += UpdateTitle;
+            query.ResultsLoaded += TrimResults;
+        }
+        if (body is TablePage page) page.ResultsLoaded += TrimResults;
         UpdateTitle();
         var close = Action("×", "关闭", () => CloseTabAsync(tab));
         close.Padding = new Thickness(5, 0);
@@ -603,15 +668,19 @@ internal sealed partial class MainWindow : Window
     private async Task OpenFileAsync()
     {
         RequireDatabase();
+        var source = db;
+        string schema = Schema;
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = "打开 SQL 文件", AllowMultiple = false,
             FileTypeFilter = [new FilePickerFileType("SQL") { Patterns = ["*.sql"] }, FilePickerFileTypes.All]
         });
         if (files.Count == 0) return;
-        await using var stream = await files[0].OpenReadAsync();
+        using var file = files[0];
+        await using var stream = await file.OpenReadAsync();
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true), true);
-        AddQuery(await reader.ReadToEndAsync(), files[0].Name);
+        string sql = await reader.ReadToEndAsync(lifetime.Token);
+        if (source == db && schema == Schema && !closed) AddQuery(sql, file.Name);
     }
 
     private async Task SaveAsync(bool file, TabItem? target = null)
@@ -705,28 +774,45 @@ internal sealed partial class MainWindow : Window
             tab = AddTab(new Document(schema, "表 · " + schema), grid);
         }
         else FocusTab(tab);
-        var data = await source.ObjectListAsync(schema, lifetime.Token);
-        if (SessionOf(tab) == source) ResultsGrid.Bind((DataGrid)tab.Content!, data);
+        if (listLoads.TryGetValue(tab, out var prior)) prior.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        listLoads[tab] = request;
+        try
+        {
+            var data = await source.ObjectListAsync(schema, request.Token);
+            if (!request.IsCancellationRequested && SessionOf(tab) == source)
+            {
+                ResultsGrid.Bind((DataGrid)tab.Content!, data);
+                TrimResults();
+            }
+        }
+        catch (Exception) when (request.IsCancellationRequested) { }
+        finally { if (listLoads.GetValueOrDefault(tab) == request) listLoads.Remove(tab); }
     }
 
     private async Task RefreshAsync()
     {
         RequireDatabase();
+        var source = db;
+        string schema = Schema;
         if (Active?.Content is TablePage table) await table.ReloadAsync();
         else if (Active?.Content is DataGrid && Active.Tag is Document doc && doc.Schema == Schema)
             await ShowTablesAsync();
+        if (source != db || Schema != schema || closed) return;
         await LoadAsync();
-        if (inspector.IsVisible) inspector.Reload();
+        if (source == db && Schema == schema && inspector.IsVisible && !closed) inspector.Reload();
     }
 
     private bool NeedsConfirmation() => SessionTabs().Any(NeedsConfirmation);
     private static bool NeedsConfirmation(TabItem tab) => tab.Content is QueryPage { Dirty: true } or QueryPage { IsRunning: true }
         or TablePage { IsRunning: true };
-    private Task<bool> ConfirmCloseAsync() => Dialogs.ConfirmAsync(this, "关闭查询",
+    private Task<bool> ConfirmCloseAsync(string? connection = null) =>
+        Dialogs.ConfirmAsync(this, connection == null ? "关闭查询" : $"断开连接  ·  {connection}",
         "仍有未保存的 SQL 或正在执行的操作。继续将放弃未保存的修改，并请求停止操作。已执行的修改可能仍然有效。");
 
-    private static void Stop(TabItem tab)
+    private void Stop(TabItem tab)
     {
+        if (listLoads.Remove(tab, out var request)) request.Cancel();
         if (tab.Content is QueryPage q) q.Stop();
         if (tab.Content is TablePage t) t.Stop();
     }

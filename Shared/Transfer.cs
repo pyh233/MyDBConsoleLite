@@ -32,22 +32,26 @@ internal static class Transfer
         if (data.Columns.Count == 0) throw new InvalidOperationException("没有可导出的字段。");
     }
 
-    public static void WriteJson(Stream output, DataTable data)
+    public static void WriteJson(Stream output, DataTable data, CancellationToken ct = default)
     {
         Check(data);
         using var json = new Utf8JsonWriter(output, new JsonWriterOptions { Indented = true });
         json.WriteStartArray();
         foreach (DataRowView row in data.DefaultView)
         {
+            ct.ThrowIfCancellationRequested();
             json.WriteStartObject();
             foreach (DataColumn column in data.Columns)
+            {
                 json.WriteString(column.ColumnName, row.Row[column] as string);
+                if (json.BytesPending >= 128 * 1024) json.Flush();
+            }
             json.WriteEndObject();
         }
         json.WriteEndArray();
     }
 
-    public static void WriteSql(Stream output, DataTable data, DbKind kind, DbObject? table, DataTable? fields = null)
+    public static void WriteSql(Stream output, DataTable data, DbKind kind, DbObject? table, DataTable? fields = null, CancellationToken ct = default)
     {
         Check(data);
         string Id(string name) => Identifier(kind, name);
@@ -60,6 +64,7 @@ internal static class Transfer
         if (table == null) writer.WriteLine("-- 请将 exported_data 替换为目标表名。");
         foreach (DataRowView row in data.DefaultView)
         {
+            ct.ThrowIfCancellationRequested();
             string Field(DataColumn column)
             {
                 if (row.Row[column] is not string text) return "NULL";
@@ -90,7 +95,7 @@ internal static class Transfer
         return false;
     }
 
-    public static void WriteCsv(Stream output, DataTable data, bool spreadsheet = false)
+    public static void WriteCsv(Stream output, DataTable data, bool spreadsheet = false, CancellationToken ct = default)
     {
         Check(data);
         using var writer = new StreamWriter(output, new UTF8Encoding(true), leaveOpen: true) { NewLine = "\r\n" };
@@ -103,7 +108,10 @@ internal static class Transfer
         }
         writer.WriteLine(string.Join(",", data.Columns.Cast<DataColumn>().Select(c => Csv(c.ColumnName))));
         foreach (DataRowView row in data.DefaultView)
+        {
+            ct.ThrowIfCancellationRequested();
             writer.WriteLine(string.Join(",", row.Row.ItemArray.Select(Csv)));
+        }
     }
 
     // Match macOS: only an unquoted \N is SQL NULL. Empty fields remain empty strings.

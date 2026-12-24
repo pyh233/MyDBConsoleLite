@@ -254,6 +254,21 @@ extension Page {
         b.access.toolTip = b.access.stringValue
     }
 
+    func releaseTableRows() -> Int {
+        guard let b = surface, b.displayedMode == 0, job == nil, !dirty, view.window == nil,
+              !result.rows.isEmpty else { return 0 }
+        let bytes = result.estimatedBytes
+        let message = "已释放后台表数据，按 ⌘R 刷新当前页。"
+        result = QueryResult(message: message)
+        fields.removeAll()
+        grid.onEdit = nil
+        grid.display(result)
+        countLabel.stringValue = "待刷新"
+        updateActions()
+        setNote(message)
+        return bytes
+    }
+
     func loadTable() {
         guard let relation = table, let b = surface else { return }
         guard job == nil else { mode.selectedSegment = b.displayedMode; return }
@@ -302,7 +317,10 @@ extension Page {
             self.result = data
             b.sql = sql
             b.more = section == 0 && data.rows.count > size
-            if b.more { self.result.rows.removeLast() }
+            if b.more {
+                self.result.rows.removeLast()
+                if !self.result.sqliteTypes.isEmpty { self.result.sqliteTypes.removeLast() }
+            }
             let count = self.result.rows.count
             self.grid.rowOffset = section == 0 ? offset : 0
             if section == 0 {
@@ -324,6 +342,7 @@ extension Page {
             self.updateActions()
             let detail = data.message.isEmpty ? "" : "    ·    " + data.message
             self.setNote("\(relation.schema).\(relation.name)    ·    " + self.countLabel.stringValue + "    ·    " + self.lastDuration + detail)
+            self.app.trimTableCache()
         }
     }
 

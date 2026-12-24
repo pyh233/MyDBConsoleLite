@@ -6,6 +6,8 @@ struct DBError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 struct QueryResult {
+    static let byteLimit = 32_000_000
+    static let fieldLimit = 1_048_576
     var columns: [String] = []
     var rows: [[String?]] = []
     var affected = 0
@@ -13,8 +15,13 @@ struct QueryResult {
     var message = ""
     // SQLite allows an integer and its string representation to be distinct keys.
     var sqliteTypes: [[UInt8]] = []
+    // Estimated while decoding, so switching tabs never scans every cell.
+    var estimatedBytes = 0
 }
 protocol SQLConnection: AnyObject {
+    // A session job can issue multiple statements. Interrupt alone has no
+    // effect between statements, so also check before entering the driver.
+    var checkCancellation: (() throws -> Void)? { get set }
     func run(_ sql: String, limit: Int) throws -> QueryResult
     func interrupt()
     func close()
@@ -67,6 +74,7 @@ struct Profile: Codable {
 }
 
 final class SQLiteConnection: SQLConnection {
+    var checkCancellation: (() throws -> Void)?
     private var db: OpaquePointer?
     private let lock = NSLock()
     init(_ profile: Profile, create: Bool = false) throws {
@@ -88,6 +96,7 @@ final class SQLiteConnection: SQLConnection {
     }
     deinit { close() }
     func run(_ sql: String, limit: Int) throws -> QueryResult {
+        try checkCancellation?()
         guard let db else { throw error() }
         guard !sql.utf8.contains(0) else { throw DBError("SQL 中不能包含空字符") }
         var st: OpaquePointer?
@@ -104,34 +113,44 @@ final class SQLiteConnection: SQLConnection {
         defer { sqlite3_finalize(st) }
         let n = Int32(sqlite3_column_count(st))
         var r = QueryResult(columns: (0..<n).map { String(cString: sqlite3_column_name(st, $0)) })
+        // NULL still occupies a String? slot and one sqliteTypes entry. The
+        // two row arrays also have their own storage and outer array slots.
+        let rowCost = 64 + Int(n) * (MemoryLayout<String?>.stride + MemoryLayout<UInt8>.stride)
+        let readOnly = sqlite3_stmt_readonly(st) != 0
         var bytes = 0
+        try checkCancellation?()
         while true {
             let rc = sqlite3_step(st)
             if rc == SQLITE_DONE { break }
             guard rc == SQLITE_ROW else { throw error() }
-            if r.rows.count >= limit || bytes > 32_000_000 {
+            if r.rows.count >= limit || bytes + rowCost > QueryResult.byteLimit {
                 r.truncated = true
-                if bytes > 32_000_000 { r.message = "结果超过 32 MB，已限制显示" }
-                if sqlite3_stmt_readonly(st) != 0 { break }
+                if bytes + rowCost > QueryResult.byteLimit { r.message = "结果超过 32 MB，已限制显示" }
+                if readOnly { break }
                 continue
             }
+            bytes += rowCost
             r.sqliteTypes.append((0..<n).map { UInt8(sqlite3_column_type(st,$0)) })
             let row = (0..<n).map { i -> String? in
                 let t = sqlite3_column_type(st, i)
                 if t == SQLITE_NULL { return nil }
                 let count = Int(sqlite3_column_bytes(st, i))
-                if count > 1_048_576 || bytes + count > 32_000_000 {
+                let cost = t == SQLITE_BLOB ? 2 + count * 2 : count
+                if count > QueryResult.fieldLimit || bytes + cost > QueryResult.byteLimit {
                     r.truncated = true
                     r.message = "包含过大的字段，已限制显示"
-                    return "⟨\(count) bytes⟩"
+                    let placeholder = "⟨\(count) bytes⟩"
+                    bytes += placeholder.utf8.count
+                    return placeholder
                 }
-                bytes += count + 16
+                bytes += cost
                 if t == SQLITE_BLOB { return "0x" + (sqlite3_column_blob(st, i).map { Data(bytes: $0, count: count).hex } ?? "") }
                 guard let p = sqlite3_column_text(st, i) else { return "" }
                 return String(decoding: UnsafeBufferPointer(start: p, count: count), as: UTF8.self)
             }
             r.rows.append(row)
         }
+        r.estimatedBytes = bytes + r.columns.reduce(0) { $0 + 16 + $1.utf8.count }
         if sqlite3_total_changes64(db) != before { r.affected = Int(sqlite3_changes64(db)) }
         return r
     }
@@ -146,13 +165,22 @@ final class Session {
     private var connection: SQLConnection?
     private var closing = false
     private var current: UUID?
-    private var cancelled = Set<UUID>()
+    // Membership covers both queued and running work. A cancel after SQL
+    // completion but before delivery on the main thread must be a no-op.
+    private var pending = Set<UUID>()
     init(_ profile: Profile) { self.profile = profile }
     func connect(_ password: String, completion: @escaping (Result<[String], Error>) -> Void) {
         queue.async {
             let result = Result { () -> [String] in
+                try self.ensureRunning()
                 let db = try self.profile.open(password)
+                db.checkCancellation = { [weak self] in try self?.ensureRunning() }
                 self.lock.lock()
+                guard !self.closing else {
+                    self.lock.unlock()
+                    db.close()
+                    throw DBError("操作已取消")
+                }
                 self.connection = db
                 self.lock.unlock()
                 return try Catalog.namespaces(db, self.profile)
@@ -164,14 +192,17 @@ final class Session {
     func submit<T>(_ job: @escaping (SQLConnection) throws -> T, completionModes: [RunLoop.Mode]? = nil,
                    then: @escaping (Result<T, Error>) -> Void) -> UUID {
         let token = UUID()
+        lock.lock()
+        if !closing { pending.insert(token) }
+        lock.unlock()
         queue.async {
             let result = Result { () -> T in
                 self.lock.lock()
-                let stop = self.closing || self.cancelled.remove(token) != nil
+                let stop = self.closing || !self.pending.contains(token)
                 let db = self.connection
                 self.current = token
                 self.lock.unlock()
-                defer { self.lock.lock(); self.current = nil; self.cancelled.remove(token); self.lock.unlock() }
+                defer { self.lock.lock(); self.current = nil; self.pending.remove(token); self.lock.unlock() }
                 guard let db, !stop else { throw DBError("操作已取消") }
                 return try job(db)
             }
@@ -186,18 +217,27 @@ final class Session {
     }
     func cancel(_ token: UUID) {
         lock.lock()
-        cancelled.insert(token)
-        if current == token { connection?.interrupt() }
+        if pending.remove(token) != nil && current == token { connection?.interrupt() }
         lock.unlock()
     }
     func ensureRunning() throws {
         lock.lock(); defer { lock.unlock() }
-        if closing || (current.map { cancelled.contains($0) } ?? false) { throw DBError("操作已取消") }
+        if closing || (current.map { !pending.contains($0) } ?? false) { throw DBError("操作已取消") }
     }
     func close() {
-        lock.lock(); closing = true; let db = connection; lock.unlock()
+        lock.lock()
+        guard !closing else { lock.unlock(); return }
+        closing = true
+        pending.removeAll()
+        let db = connection
+        lock.unlock()
         db?.interrupt()
-        queue.async { self.connection?.close() }
+        queue.async {
+            self.lock.lock()
+            self.connection = nil
+            self.lock.unlock()
+            db?.close()
+        }
     }
 }
 

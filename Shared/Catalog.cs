@@ -15,8 +15,19 @@ internal sealed partial class DbSession
             return result.Data;
         }, ct);
 
+    // The SQLite browser exposes main only. Never relabel main's objects as an
+    // attached database; explicitly qualified SQL on the connection still works.
+    private void CheckCatalog(string schema)
+    {
+        if (Profile.Kind == DbKind.SQLite && !schema.Equals("main", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("SQLite 对象浏览器仅支持 main，请在查询中使用完整的附加数据库名。");
+    }
+
     private Task<DataTable> MetadataAsync(DbObject obj, string sql, CancellationToken ct)
-        => CatalogAsync(sql, ct, ("@schema", obj.Schema), ("@name", obj.Name));
+    {
+        CheckCatalog(obj.Schema);
+        return CatalogAsync(sql, ct, ("@schema", obj.Schema), ("@name", obj.Name));
+    }
 
     public async Task<List<string>> SchemasAsync(CancellationToken ct)
     {
@@ -35,6 +46,7 @@ internal sealed partial class DbSession
 
     public async Task<List<DbObject>> ObjectsAsync(string schema, CancellationToken ct)
     {
+        CheckCatalog(schema);
         var sql = Profile.Kind switch
         {
             DbKind.SQLite => """
@@ -69,6 +81,7 @@ internal sealed partial class DbSession
 
     public async Task<DataTable> ObjectListAsync(string schema, CancellationToken ct)
     {
+        CheckCatalog(schema);
         var sql = Profile.Kind switch
         {
             DbKind.SQLite => """
@@ -158,6 +171,7 @@ internal sealed partial class DbSession
 
     public async Task<string> DdlAsync(DbObject obj, CancellationToken ct)
     {
+        CheckCatalog(obj.Schema);
         DataTable table;
         if (Profile.Kind == DbKind.MySql)
         {

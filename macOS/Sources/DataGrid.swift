@@ -251,8 +251,9 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var rowToolTips: [String] = []
     private var sqlPreviews: [Int: NSAttributedString] = [:]
     private var oldHeaderHeight: CGFloat?
-    private let scroll = NSScrollView()
-    private let table = GridTable()
+    private var scroll = NSScrollView()
+    private var table = GridTable()
+    private var parkedOrigin: NSPoint?
     private let empty = NSTextField(labelWithString: "")
     private weak var activeCell: GridCell?
     private let cellID = NSUserInterfaceItemIdentifier("grid.value")
@@ -261,14 +262,30 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
     init() {
         super.init(frame: .zero)
         appearance = NSAppearance(named: .aqua)
+        configureViewport()
+        scroll.frame = bounds
+        addSubview(scroll)
+        empty.font = NSFont.systemFont(ofSize: 13)
+        empty.textColor = GridStyle.muted
+        empty.alignment = .center
+        empty.lineBreakMode = .byTruncatingTail
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        empty.isHidden = true
+        addSubview(empty)
+        NSLayoutConstraint.activate([
+            empty.centerXAnchor.constraint(equalTo: centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 10),
+            empty.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9)
+        ])
+    }
+
+    private func configureViewport() {
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.backgroundColor = .white
-        scroll.frame = bounds
         scroll.autoresizingMask = [.width, .height]
-        addSubview(scroll)
         table.grid = self
         table.style = .plain
         table.backgroundColor = .white
@@ -290,18 +307,46 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.target = self
         table.doubleAction = #selector(doubleClick)
         scroll.documentView = table
-        empty.font = NSFont.systemFont(ofSize: 13)
-        empty.textColor = GridStyle.muted
-        empty.alignment = .center
-        empty.lineBreakMode = .byTruncatingTail
-        empty.translatesAutoresizingMaskIntoConstraints = false
-        empty.isHidden = true
-        addSubview(empty)
-        NSLayoutConstraint.activate([
-            empty.centerXAnchor.constraint(equalTo: centerXAnchor),
-            empty.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 10),
-            empty.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9)
-        ])
+    }
+
+    // A detached NSTableView retains its visible cells and backing storage.
+    // Keep the model, actual columns and selection in a zero-sized viewport.
+    func parkViewport() {
+        guard window == nil, scroll.superview != nil, !data.rows.isEmpty else { return }
+        parkedOrigin = scroll.contentView.bounds.origin
+        let previous = table
+        let selection = previous.selectedRowIndexes
+        let height = previous.headerView?.frame.height ?? GridStyle.compactHeaderHeight
+        previous.delegate = nil
+        previous.dataSource = nil
+        scroll.removeFromSuperview()
+        scroll.documentView = nil
+        table = GridTable()
+        scroll = NSScrollView()
+        configureViewport()
+        table.delegate = nil
+        table.headerView?.setFrameSize(NSSize(width: 0, height: height))
+        for column in previous.tableColumns {
+            previous.removeTableColumn(column)
+            table.addTableColumn(column)
+        }
+        table.reloadData()
+        table.selectRowIndexes(selection, byExtendingSelection: false)
+        table.delegate = self
+        sqlPreviews.removeAll()
+    }
+
+    func restoreViewport() {
+        guard scroll.superview == nil else { return }
+        scroll.frame = bounds
+        addSubview(scroll, positioned: .below, relativeTo: empty)
+        scroll.layoutSubtreeIfNeeded()
+        if let origin = parkedOrigin {
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            parkedOrigin = nil
+        }
+        drawFocus()
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
@@ -321,6 +366,7 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // Keep the live header and user-adjusted widths while a new page is loading.
     func clearRows() {
+        parkedOrigin = nil
         table.deselectAll(nil)
         selectedColumn = nil
         data = QueryResult(columns: data.columns)
@@ -335,7 +381,8 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
                  primaryKeys: Set<String> = [], sortColumn: String? = nil, ascending: Bool = true,
                  rowToolTips: [String] = []) {
         let sameColumns = result.columns == data.columns && !result.columns.isEmpty
-        let previousX = sameColumns ? scroll.contentView.bounds.minX : 0
+        let previousX = sameColumns ? (parkedOrigin?.x ?? scroll.contentView.bounds.minX) : 0
+        parkedOrigin = nil
         table.deselectAll(nil)
         selectedColumn = nil
         if !sameColumns {
@@ -408,6 +455,7 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.headerView?.needsDisplay = true
         scroll.layoutSubtreeIfNeeded()
         let origin = NSPoint(x: previousX, y: -height)
+        if scroll.superview == nil { parkedOrigin = origin }
         scroll.contentView.scroll(to: origin)
         scroll.reflectScrolledClipView(scroll.contentView)
         empty.stringValue = result.message.isEmpty ? (result.columns.isEmpty ? "暂无结果" : "没有符合条件的记录") : result.message

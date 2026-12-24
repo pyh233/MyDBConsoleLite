@@ -46,22 +46,84 @@ enum Transfer {
         return output
     }
 
-    static func json(_ r: QueryResult) throws -> Data {
-        // Duplicate aliases are legal in SELECT results. Give each a unique JSON key.
+    // Duplicate aliases are legal, including aliases that already contain a suffix.
+    private static func jsonKeys(_ names: [String]) -> [String] {
         var used = Set<String>()
-        let keys = r.columns.map { name -> String in
-            var key = name, n = 2
-            while !used.insert(key).inserted { key = name + "_" + String(n); n += 1 }
+        var nextSuffix = [String: Int]()
+        return names.map { name in
+            if used.insert(name).inserted { return name }
+            var suffix = nextSuffix[name] ?? 2
+            var key: String
+            repeat {
+                key = name + "_" + String(suffix)
+                suffix += 1
+            } while !used.insert(key).inserted
+            nextSuffix[name] = suffix
             return key
         }
-        let objects = r.rows.map { row -> [String: Any] in
-            var object = [String: Any]()
-            for (key, value) in zip(keys, row) {
-                if let value { object[key] = value } else { object[key] = NSNull() }
-            }
-            return object
+    }
+
+    static func writeJSON(_ result: QueryResult, to destination: URL) throws {
+        // Stage on the destination volume. The private directory hides partial
+        // data while the file itself inherits the normal permissions for a save.
+        let manager = FileManager.default
+        let folder = destination.deletingLastPathComponent()
+            .appendingPathComponent(".mydbconsole-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false,
+                                    attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: folder) }
+        let temporary = folder.appendingPathComponent("export.json")
+        try Data().write(to: temporary, options: .withoutOverwriting)
+        let file = try FileHandle(forWritingTo: temporary)
+        do {
+            try streamJSON(result, to: file)
+            try file.synchronize()
+            try file.close()
+        } catch {
+            try? file.close()
+            throw error
         }
-        return try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+
+        if manager.fileExists(atPath: destination.path) {
+            let attrs = try manager.attributesOfItem(atPath: destination.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular else {
+                throw DBError("请选择普通文件作为导出目标。")
+            }
+            _ = try manager.replaceItemAt(destination, withItemAt: temporary)
+        } else {
+            try manager.moveItem(at: temporary, to: destination)
+        }
+    }
+
+    private static func streamJSON(_ result: QueryResult, to file: FileHandle) throws {
+        let keys = jsonKeys(result.columns)
+        let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let chunkSize = 128 * 1024
+        var buffer = Data("[".utf8)
+        for (index, row) in result.rows.enumerated() {
+            guard row.count == keys.count else { throw DBError("第 \(index + 1) 条数据与表头列数不匹配。") }
+            try autoreleasepool {
+                var object = Dictionary<String, Any>(minimumCapacity: keys.count)
+                for (key, value) in zip(keys, row) {
+                    if let value { object[key] = value } else { object[key] = NSNull() }
+                }
+                // Encode a one-row array to preserve Foundation's nested indentation.
+                // Keep the leading newline, omitting the brackets and final newline.
+                let encoded = try JSONSerialization.data(withJSONObject: [object], options: options)
+                var body = encoded.dropFirst().dropLast()
+                if body.last == 10 { body = body.dropLast() }
+                if index != 0 { buffer.append(44) }
+                if buffer.count + body.count >= chunkSize {
+                    try file.write(contentsOf: buffer)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                if body.count >= chunkSize { try file.write(contentsOf: body) }
+                else { buffer.append(body) }
+            }
+        }
+        if result.rows.isEmpty { buffer.append(10) }
+        buffer.append(contentsOf: [10, 93])
+        try file.write(contentsOf: buffer)
     }
 
     private static func validate(_ columns: [String]) throws {

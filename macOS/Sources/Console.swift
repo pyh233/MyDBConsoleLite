@@ -171,6 +171,7 @@ final class Console: NSObject, NSWindowDelegate {
         else if let node = selected, let root = root(node.profile.id) { refreshRoot(root) }
     }
     func activate(_ page:Page?) {
+        page?.lastViewed = ProcessInfo.processInfo.systemUptime
         if let page, let child = floating[page] {
             updateFloatingTitle(page, child)
             child.makeKeyAndOrderFront(nil)
@@ -180,10 +181,15 @@ final class Console: NSObject, NSWindowDelegate {
         if let active = NSApp.mainWindow, floating.values.contains(active) {
             window.makeKeyAndOrderFront(nil)
         }
+        let previous = mainPage
         body.subviews.forEach{$0.removeFromSuperview()}
+        if let previous, previous !== page, floating[previous] == nil, pages.contains(previous) {
+            previous.grid.parkViewport()
+        }
         mainPage = page
         if let page {
             body.fill(page.view)
+            page.grid.restoreViewport()
             let p = page.session.profile
             activeLabel.stringValue = p.name + (p.readOnly ? " · 只读" : "  /  " + page.schema)
             activeLabel.toolTip = p.detail
@@ -203,15 +209,33 @@ final class Console: NSObject, NSWindowDelegate {
             status.stringValue = "就绪"; statusSide.stringValue = ""
         }
         inspect(page?.session,page?.selectedRelation)
+        trimTableCache()
         renderTabs()
     }
+    // A soft budget for retained results, not a cap on process memory. Only
+    // inactive table data is reconstructible. Never rerun arbitrary SQL here.
+    func trimTableCache() {
+        let budget = 96 * 1024 * 1024
+        var excess = pages.reduce(0) { $0 + $1.cachedBytes } - budget
+        guard excess > 0 else { return }
+        let inactive = pages.filter { $0 !== mainPage && floating[$0] == nil && $0.table != nil }
+        for page in inactive.sorted(by: { $0.lastViewed < $1.lastViewed }) {
+            excess -= page.releaseTableRows()
+            if excess <= 0 { break }
+        }
+    }
     func renderTabs() {
-        tabs.arrangedSubviews.forEach { tabs.removeArrangedSubview($0); $0.removeFromSuperview() }
+        var desired = [NSView]()
         var chosen:NSView?
         for (page,child) in floating { updateFloatingTitle(page,child) }
         for page in mainPages {
             let isActive = page === mainPage
             let name = (page.dirty ? "• " : "") + String(page.name.prefix(22))
+            if let item = page.tabItem, item.active == isActive, item.name == page.name, item.dirty == page.dirty {
+                desired.append(contentsOf: [item.view,item.divider])
+                if isActive { chosen = item.view }
+                continue
+            }
             let title = button(name,page.designer != nil ? "square.and.pencil" : page.table == nil ? "doc.text":"tablecells",isActive ? Ink.blue:Ink.sub,tip:page.session.profile.name + " / " + page.name) { [weak self, weak page] in self?.activate(page) }
             let close = button("","xmark",Ink.sub,tip:"关闭  ⌘W") { [weak self,weak page] in if let page { self?.remove(page) } }
             close.image = symbol("xmark",Ink.sub,10)
@@ -221,8 +245,21 @@ final class Console: NSObject, NSWindowDelegate {
             title.menu = menu
             close.menu = menu
             tab.arrangedSubviews.forEach { $0.menu = menu }
-            tabs.addArrangedSubview(tab); tabs.addArrangedSubview(separator(36))
+            let divider = separator(36)
+            page.tabItem = (isActive, page.name, page.dirty, tab, divider)
+            desired.append(contentsOf: [tab,divider])
             if isActive { chosen = tab }
+        }
+        // Existing tabs keep their relative order, even when one leaves for a
+        // separate window. Avoid rebuilding all controls on every activation.
+        let old = Set(tabs.arrangedSubviews)
+        let next = Set(desired)
+        for view in old.subtracting(next) {
+            tabs.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for (index, view) in desired.enumerated() where !old.contains(view) {
+            tabs.insertArrangedSubview(view, at:index)
         }
         tabs.setFrameSize(NSSize(width:tabs.fittingSize.width,height:36))
         tabs.layoutSubtreeIfNeeded()

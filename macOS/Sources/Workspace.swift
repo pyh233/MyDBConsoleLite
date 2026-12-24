@@ -77,8 +77,21 @@ extension Console {
     func showHistory() { browse(.history) }
     func browse(_ category:Category) {
         guard let (s,n) = context() else { return }
+        browse(category,in:s,schema:n)
+    }
+    func browse(_ category:Category,in s:Session,schema n:String) {
+        guard sessions[s.profile.id] === s else { return }
         guard let node = schemaNode(s.profile.id,n) else { warn("请先选择一个数据库或模式。"); return }
-        if !node.ready { load(node) { [weak self] in self?.browse(category) }; return }
+        if !node.ready {
+            let selection = selected
+            let origin = current
+            load(node) { [weak self, weak node, weak selection, weak origin] in
+                guard let self, let node, self.schemaNode(s.profile.id,n) === node,
+                      self.selected === selection, self.current === origin else { return }
+                self.browse(category,in:s,schema:n)
+            }
+            return
+        }
         if let group = node.children.first(where:{$0.kind == category}) {
             tree.expandItem(node); tree.expandItem(group); focusNode(group)
         }

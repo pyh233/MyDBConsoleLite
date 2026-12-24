@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Text;
 using Microsoft.Data.Sqlite;
 using MySqlConnector;
 using Npgsql;
@@ -191,6 +192,7 @@ internal sealed partial class DbSession : IAsyncDisposable
         {
             if (disposed) return;
             disposed = true;
+            lock (history) history.Clear();
             await Task.Run(async () => await connection.DisposeAsync()).ConfigureAwait(false);
         }
         finally { gate.Release(); }
@@ -213,6 +215,7 @@ internal sealed partial class DbSession : IAsyncDisposable
     public string Qualified(DbObject obj) => Quote(obj.Schema) + "." + Quote(obj.Name);
 
     private readonly List<HistoryItem> history = [];
+    private const int MaxHistoryChars = 512 * 1024;
     public IReadOnlyList<HistoryItem> History { get { lock (history) return history.ToArray(); } }
 
     public Task<List<DbResult>> QueryAsync(string schema, string sql, int limit, CancellationToken ct)
@@ -236,7 +239,14 @@ internal sealed partial class DbSession : IAsyncDisposable
                 lock (history)
                 {
                     history.Insert(0, new HistoryItem(sql, schema, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
-                    if (history.Count > 100) history.RemoveAt(history.Count - 1);
+                    int chars = 0;
+                    for (int i = 0; i < history.Count; i++)
+                    {
+                        chars += history[i].Sql.Length;
+                        if (i < 100 && chars <= MaxHistoryChars) continue;
+                        history.RemoveRange(i, history.Count - i);
+                        break;
+                    }
                 }
             return results;
         }, ct);
@@ -254,6 +264,42 @@ internal sealed partial class DbSession : IAsyncDisposable
     private const int MaxRows = 100_000;
     private const int MaxFieldLength = 1_048_576;
     private const int MaxResults = 64;
+
+    // A partial page cannot be exported. A complete row on that page can still be
+    // checked against its current database value before an update or deletion.
+    private sealed record PartialRows(DataTable Source, HashSet<DataRow> Rows);
+    public static bool RowOmitted(DataRow row) => row.Table.ExtendedProperties["Omitted"] is true &&
+        (row.Table.ExtendedProperties["PartialRows"] is not PartialRows partial ||
+         partial.Source != row.Table || partial.Rows.Contains(row));
+
+    private static DataTable? ReadColumns(DbDataReader reader, ref int remaining, CancellationToken ct)
+    {
+        // Include the column object, storage, label and metadata even for empty results.
+        if (reader.FieldCount > remaining / ResultMemory.ColumnCost) return null;
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var next = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < reader.FieldCount; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string name = reader.GetName(i);
+            if (string.IsNullOrEmpty(name)) name = $"列{i + 1}";
+            string unique = name;
+            if (!used.Add(unique))
+            {
+                int suffix = next.GetValueOrDefault(name, 2);
+                do { unique = $"{name} ({suffix++})"; } while (!used.Add(unique));
+                next[name] = suffix;
+            }
+            string type = reader.GetDataTypeName(i);
+            long cost = ResultMemory.ColumnCost + 2L * (unique.Length + (long)type.Length);
+            if (cost > remaining) return null;
+            remaining -= (int)cost;
+            var col = table.Columns.Add(unique, typeof(string));
+            col.ExtendedProperties["Type"] = type;
+        }
+        return table;
+    }
 
     private async Task<List<DbResult>> ReadAsync(string sql, int limit, bool page, CancellationToken ct,
         params (string Name, object Value)[] parameters)
@@ -278,33 +324,34 @@ internal sealed partial class DbSession : IAsyncDisposable
             cmd.Parameters.Add(parameter);
         }
 
-        int remaining = 32 * 1024 * 1024;
+        int remaining = ResultMemory.ReadBudget;
+        bool exhausted = false;
         limit = Math.Clamp(limit, 1, MaxRows);
         var results = new List<DbResult>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         do
         {
             ct.ThrowIfCancellationRequested();
-            if (reader.FieldCount == 0) continue;
+            if (reader.FieldCount == 0 || exhausted) continue;
             if (results.Count >= MaxResults)
             {
                 results[^1] = results[^1] with { Truncated = true, Message = $"只显示前 {MaxResults} 个结果集" };
                 continue;
             }
 
-            var table = new DataTable { Locale = CultureInfo.InvariantCulture };
-            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < reader.FieldCount; i++)
+            int before = remaining;
+            var table = ReadColumns(reader, ref remaining, ct);
+            if (table == null)
             {
-                var name = reader.GetName(i);
-                if (string.IsNullOrEmpty(name)) name = $"列{i+1}";
-                var unique = name;
-                for (int n = 2; !used.Add(unique); n++) unique = $"{name} ({n})";
-                var col = table.Columns.Add(unique, typeof(string));
-                col.ExtendedProperties["Type"] = reader.GetDataTypeName(i);
+                const string notice = "结果总量达到 32 MB 显示上限，后续结果集已省略。";
+                if (page) throw new InvalidOperationException(notice);
+                results.Add(new DbResult(new DataTable(), notice, true));
+                exhausted = true;
+                continue;
             }
 
-            bool more = false, largeField = false;
+            bool more = false;
+            HashSet<DataRow>? incomplete = null;
             while (await reader.ReadAsync(ct))
             {
                 ct.ThrowIfCancellationRequested();
@@ -312,33 +359,36 @@ internal sealed partial class DbSession : IAsyncDisposable
                 var values = new object[table.Columns.Count];
                 // 分页按固定偏移读取，保留整页行号；超大字段用占位符，避免翻页跳过记录。
                 int rowBudget = page ? remaining / (limit - table.Rows.Count) : remaining;
-                remaining -= 64;
+                remaining -= ResultMemory.RowCost;
+                bool partial = false;
                 for (int i = 0; i < values.Length; i++)
                 {
-                    if (reader.IsDBNull(i)) { values[i] = DBNull.Value; remaining -= 8; continue; }
+                    if (reader.IsDBNull(i)) { values[i] = DBNull.Value; remaining -= ResultMemory.NullCost; continue; }
                     if (reader.GetFieldType(i) == typeof(byte[]))
                         table.Columns[i].ExtendedProperties["Binary"] = true;
-                    var text = FieldText(reader, i, ref largeField);
+                    int maxChars = page ? Math.Clamp(rowBudget / 2, 128, MaxFieldLength) : MaxFieldLength;
+                    var text = FieldText(reader, i, maxChars, ref partial);
                     if (!page && text.Length * 2 > remaining) { remaining = 0; more = true; break; }
-                    if (page && text.Length > 128 && text.Length * 2 > rowBudget)
-                    {
-                        text = $"⟨{text.Length:N0} 字符⟩";
-                        largeField = true;
-                    }
                     values[i] = text;
-                    rowBudget -= 32 + text.Length * 2;
-                    remaining -= 32 + text.Length * 2;
+                    rowBudget -= ResultMemory.TextCost + text.Length * 2;
+                    remaining -= ResultMemory.TextCost + text.Length * 2;
                 }
                 if (more) break;
                 if (page && remaining < 0)
                     throw new InvalidOperationException("当前页超过 32 MB，请减少每页记录数或用 SQL 选择部分字段。");
-                table.Rows.Add(values);
+                var row = table.Rows.Add(values);
+                if (partial) (incomplete ??= []).Add(row);
             }
             string message = page ? "" : $"{table.Rows.Count:N0} 行";
             if (!page && more) message += remaining <= 0 ? "，结果达到 32 MB 显示上限" : "，还有更多记录";
-            if (largeField) table.ExtendedProperties["Omitted"] = true;
-            if (largeField) message += page ? "过大字段已省略" : "，过大字段已省略";
-            results.Add(new DbResult(table, message, more || (!page && largeField)));
+            if (incomplete != null)
+            {
+                table.ExtendedProperties["Omitted"] = true;
+                table.ExtendedProperties["PartialRows"] = new PartialRows(table, incomplete);
+                message += (page ? "" : "，") + $"{incomplete.Count} 行含已省略的过大字段";
+            }
+            ResultMemory.SetEstimate(table, before - remaining);
+            results.Add(new DbResult(table, message, more || (!page && incomplete != null)));
         } while (await reader.NextResultAsync(ct));
 
         if (results.Count == 0)
@@ -347,18 +397,31 @@ internal sealed partial class DbSession : IAsyncDisposable
         return results;
     }
 
-    private static string FieldText(DbDataReader reader, int i, ref bool largeField)
+    private static string FieldText(DbDataReader reader, int i, int maxChars, ref bool largeField)
     {
         long bytes = 0;
+        bool binary = false;
         if (reader is SqliteDataReader sqlite && sqlite.Handle is { } statement)
         {
             int type = NativeSqlite.sqlite3_column_type(statement, i);
             if (type is NativeSqlite.SQLITE_BLOB or NativeSqlite.SQLITE_TEXT)
                 bytes = NativeSqlite.sqlite3_column_bytes(statement, i);
+            binary = type == NativeSqlite.SQLITE_BLOB;
+            if (type == NativeSqlite.SQLITE_TEXT && bytes > maxChars && bytes <= MaxFieldLength)
+            {
+                // Count the UTF-8 payload before allocating a string that cannot fit on this page.
+                var payload = NativeSqlite.sqlite3_column_blob(statement, i);
+                if (Encoding.UTF8.GetCharCount(payload) <= maxChars) return Encoding.UTF8.GetString(payload);
+                largeField = true;
+                return $"⟨{bytes:N0} 字节⟩";
+            }
         }
         else if (reader.GetFieldType(i) == typeof(byte[]))
+        {
+            binary = true;
             bytes = reader.GetBytes(i, 0, null, 0, 0);
-        if (bytes > MaxFieldLength)
+        }
+        if (bytes > MaxFieldLength || binary && bytes * 2 + 2 > maxChars)
         {
             largeField = true;
             return $"⟨{bytes:N0} 字节⟩";
@@ -373,7 +436,7 @@ internal sealed partial class DbSession : IAsyncDisposable
             MySqlDateTime date => date.ToString(),
             var value => Convert.ToString(value, CultureInfo.InvariantCulture) ?? ""
         };
-        if (text.Length <= MaxFieldLength) return text;
+        if (text.Length <= maxChars) return text;
         largeField = true;
         return $"⟨{text.Length:N0} 字符⟩";
     }

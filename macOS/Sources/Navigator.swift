@@ -10,7 +10,17 @@ final class Node: NSObject {
     let kind:Category
     let title:String
     let schema:String?
-    var children = [Node]()
+    var children = [Node]() { didSet { matches = nil } }
+    // NSOutlineView asks for the count and then for each child individually.
+    // Filter each group once per search, not once per row.
+    private var matches: (key: String, nodes: [Node])?
+    func matchingChildren(_ key: String) -> [Node] {
+        guard kind.group, !key.isEmpty else { matches = nil; return children }
+        if let matches, matches.key == key { return matches.nodes }
+        let nodes = children.filter { $0.title.localizedCaseInsensitiveContains(key) }
+        matches = (key, nodes)
+        return nodes
+    }
     var relations = [Relation]()
     var relation:Relation?
     var query:SavedSQL?
@@ -19,6 +29,8 @@ final class Node: NSObject {
         return ceil((title as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:13,weight:weight)]).width)
     }()
     var afterFavoriteLoad: (() -> Void)?
+    var afterLoad = [() -> Void]()
+    var reloadRequested = false
     var loading = false
     var ready = false
     init(_ p:Profile,_ kind:Category = .server,_ title:String? = nil,_ schema:String? = nil) {
@@ -109,12 +121,9 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
     func schemaNode(_ id:String,_ name:String) -> Node? { root(id)?.children.first{$0.title == name} }
     var keyword:String { search.stringValue.trimmingCharacters(in:.whitespacesAndNewlines) }
     func children(_ parent:Node?) -> [Node] {
-        let list = parent?.children ?? roots
         let key = keyword
-        if key.isEmpty { return list }
-        if parent?.kind.group == true { return list.filter{$0.title.localizedCaseInsensitiveContains(key)} }
-        if parent == nil { return list.filter{$0.ready || $0.title.localizedCaseInsensitiveContains(key)} }
-        return list
+        if let parent { return parent.matchingChildren(key) }
+        return key.isEmpty ? roots : roots.filter{$0.ready || $0.title.localizedCaseInsensitiveContains(key)}
     }
     func outlineView(_ outlineView:NSOutlineView,numberOfChildrenOfItem item:Any?) -> Int { children(item as? Node).count }
     func outlineView(_ outlineView:NSOutlineView,child index:Int,ofItem item:Any?) -> Any { children(item as? Node)[index] }
@@ -210,6 +219,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             secret = value
         }
         let s = Session(p); sessions[p.id] = s
+        selected = r
         r.loading = true; tree.reloadItem(r)
         status.stringValue = "正在连接 \(p.name)…"
         s.connect(secret) { [weak self] response in
@@ -226,14 +236,17 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
     }
     func connected(_ r:Node,_ names:[String]) {
         let p = r.profile
+        let focused = selected?.profile.id == p.id
+        let previous = focused ? selected?.schema : nil
         r.ready = true
         r.children = names.map{ Node(p,.schema,$0,$0) }
         tree.reloadItem(r,reloadChildren:true); tree.expandItem(r)
-        status.stringValue = "已连接到 \(p.name)    ·    \(names.count) 个库或模式"
-        let previous = selected?.profile.id == p.id ? selected?.schema:nil
         let first = r.children.first(where:{$0.schema == previous}) ?? r.children.first
-        selected = first ?? r
-        if r.afterFavoriteLoad == nil {
+        if focused {
+            selected = first ?? r
+            status.stringValue = "已连接到 \(p.name)    ·    \(names.count) 个库或模式"
+        }
+        if focused && r.afterFavoriteLoad == nil {
             if let first { focusNode(first) }
             if current == nil && !demoOnOpen && first == nil { newQuery() }
         }
@@ -260,7 +273,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         let closing = pages.filter{$0.session.profile.id == r.profile.id}
         guard closePages(closing) else { return false }
         r.afterFavoriteLoad = nil
-        for child in r.children { child.afterFavoriteLoad = nil }
+        for child in r.children { child.afterFavoriteLoad = nil; child.afterLoad.removeAll() }
         let disconnected = sessions.removeValue(forKey:r.profile.id)
         disconnected?.close()
         if let disconnected { forgetInspector(disconnected) }
@@ -269,13 +282,25 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         return true
     }
     func load(_ n:Node,force:Bool = false,after:(()->Void)? = nil) {
-        guard let s = sessions[n.profile.id], n.kind == .schema else { return }
+        guard let s = sessions[n.profile.id], n.kind == .schema, schemaNode(n.profile.id,n.title) === n else { return }
+        if n.loading {
+            if let after { n.afterLoad.append(after) }
+            if force { n.reloadRequested = true }
+            return
+        }
         if n.ready && !force { after?(); return }
-        if n.loading { return }
+        if let after { n.afterLoad.append(after) }
         n.loading = true; tree.reloadItem(n)
         s.submit({ try Catalog.relations($0,n.profile.kind,n.title) }) { [weak self] response in
-            guard let self, self.sessions[n.profile.id] === s else { return }
+            guard let self, self.sessions[n.profile.id] === s, self.schemaNode(n.profile.id,n.title) === n else { return }
             n.loading = false
+            if n.reloadRequested {
+                n.reloadRequested = false
+                self.load(n,force:true)
+                return
+            }
+            let callbacks = n.afterLoad
+            n.afterLoad.removeAll()
             do {
                 n.relations = try response.get(); n.ready = true
                 self.rebuild(n)
@@ -287,14 +312,13 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
                         self.openSaved(q); self.current?.run(true)
                     }
                     self.startup?()
-                } else if (self.pages.isEmpty || (self.current?.session !== s && self.selected === n)) && after == nil && n.afterFavoriteLoad == nil {
-                    self.selected = n
-                    self.browse(.tables)
+                } else if self.selected === n && self.current?.session !== s && callbacks.isEmpty && n.afterFavoriteLoad == nil {
+                    self.browse(.tables,in:s,schema:n.title)
                 }
                 for p in self.pages where p.category != nil && p.schema == n.title && p.session === s { self.browseAgain(p) }
                 let resume = n.afterFavoriteLoad
                 n.afterFavoriteLoad = nil
-                after?()
+                callbacks.forEach { $0() }
                 resume?()
             } catch { n.afterFavoriteLoad = nil; self.tree.reloadItem(n); warn(error.localizedDescription,"读取对象失败") }
         }

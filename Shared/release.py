@@ -106,7 +106,14 @@ def publish(assets):
     assets[checksums.name] = digest(checksums)
     notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
              f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
-    if version == "0.4.1":
+    if version == "0.4.2":
+        notes = ("本版修复多连接、多标签切换时的几个问题，建议多开工作区的用户更新。\n\n"
+                 "- Linux 修复断开确认期间其他窗口关闭可能导致断错连接和丢失草稿的问题。\n"
+                 "- Windows 跨库打开同一 SQL 文件时先确认目标，避免误用原连接。\n"
+                 "- macOS 修复切库或执行失败后仍能复制旧结果的问题，减少后台表格占用，加快搜索。\n"
+                 "- 优化重复刷新、取消任务和大结果处理。结果缓存估算超过 96 MiB 时优先释放闲置表页数据，"
+                 "保留页码、筛选、查询结果和草稿。按提示手动刷新即可重新加载。此预算不限制进程总内存。\n\n" + notes)
+    elif version == "0.4.1":
         notes = ("右键标签页即可批量关闭、移到新窗口、收藏或在左侧导航树中定位。"
                  "移回主窗口时会保留查询内容和结果。\n\n" + notes)
     # Never replace an already published release. Keep failed uploads as drafts.

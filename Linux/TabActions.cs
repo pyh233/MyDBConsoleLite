@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using System.Data;
 
 namespace MyDBConsoleLite;
 
@@ -13,12 +14,49 @@ internal sealed partial class MainWindow
     private IEnumerable<TabItem> SessionTabs() => tabs.Items.OfType<TabItem>()
         .Concat(detached.Where(entry => entry.Value.Session == db).Select(entry => entry.Key));
 
-    private DbSession? SessionOf(TabItem tab) => detached.TryGetValue(tab, out var child)
-        ? child.Session : tabs.Items.Contains(tab) ? db : null;
+    private DbSession? SessionOf(TabItem tab)
+    {
+        if (detached.TryGetValue(tab, out var child)) return child.Session;
+        if (tabs.Items.Contains(tab)) return db;
+        return background.Values.FirstOrDefault(workspace => workspace.Tabs.Contains(tab))?.Session;
+    }
+
+    // Count results in every connected workspace. Only idle background table pages
+    // can be released; never replay SQL or discard a query result, edit or visible window.
+    private void TrimResults()
+    {
+        if (closed || switching) return;
+        long total = 0;
+        var candidates = new List<TablePage>();
+        var all = tabs.Items.OfType<TabItem>().Concat(background.Values.SelectMany(w => w.Tabs)).Concat(detached.Keys);
+        foreach (var tab in all)
+        {
+            switch (tab.Content)
+            {
+                case QueryPage query:
+                    total += query.ResultBytes;
+                    break;
+                case TablePage page:
+                    total += page.ResultBytes;
+                    if (tab != Active && !detached.ContainsKey(tab)) candidates.Add(page);
+                    break;
+                case DataGrid grid:
+                    total += ResultMemory.Estimate(grid.ItemsSource?.OfType<DataRow>().FirstOrDefault()?.Table);
+                    break;
+            }
+        }
+        if (total <= ResultMemory.CacheBudget) return;
+        foreach (var page in candidates.OrderBy(p => p.LastUsed))
+        {
+            long bytes = page.ResultBytes;
+            if (page.ReleaseCachedData()) total -= bytes;
+            if (total <= ResultMemory.CacheBudget) break;
+        }
+    }
 
     private bool ActivateSession(DbSession source)
     {
-        if (closed || busy) return false;
+        if (closed || busy || prompting) return false;
         if (db == source) return true;
         if (background.GetValueOrDefault(source.Profile.Id)?.Session != source) return false;
         profiles.SelectedIndex = saved.FindIndex(p => p.Id == source.Profile.Id) + 1;
@@ -76,12 +114,15 @@ internal sealed partial class MainWindow
     {
         if (selection.Length == 0) return;
         var owner = detached.GetValueOrDefault(selection[0])?.Window ?? this;
+        var session = SessionOf(selection[0]);
         int pending = selection.Count(NeedsConfirmation);
         if (pending != 0 && !await Dialogs.ConfirmAsync(owner, "关闭选项卡",
                 $"即将关闭 {selection.Length} 个选项卡，其中 {pending} 个有未保存的修改或正在执行的操作。\n\n" +
                 "继续将放弃这些修改并请求停止运行中的操作。已执行的数据库修改可能仍然有效。"))
             return;
 
+        if (closed || session == null || owner == this && session != db) return;
+        if (Active is { } active && selection.Contains(active)) search.Focus();
         foreach (var tab in selection)
         {
             if (detached.ContainsKey(tab)) CloseDetached(tab);
@@ -173,7 +214,17 @@ internal sealed partial class MainWindow
             var pages = workspace.Tabs.ToList();
             int index = Math.Min(child.Index, pages.Count);
             pages.Insert(index, tab);
-            background[child.Session.Profile.Id] = workspace with { Tabs = pages.ToArray(), SelectedTab = index };
+            // SwitchProfile suppresses SelectionChanged while restoring tabs. Keep the
+            // parked schema and inspector in sync with the selected document here.
+            var doc = tab.Tag as Document;
+            int schema = doc == null ? -1 : Array.IndexOf(workspace.Schemas, doc.Schema);
+            if (schema < 0) schema = workspace.Schema;
+            background[child.Session.Profile.Id] = workspace with
+            {
+                Tabs = pages.ToArray(), SelectedTab = index, Inspected = doc?.Table,
+                Schema = schema, Catalog = schema == workspace.Schema ? workspace.Catalog : null
+            };
+            TrimResults();
         }
     }
 }

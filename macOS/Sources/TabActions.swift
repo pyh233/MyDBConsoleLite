@@ -112,6 +112,7 @@ extension Console {
         let header = row([back, separator(), location, space(), save], 8, 10).height(36).bg(Ink.gray)
         let content = NSView()
         content.fill(page.view)
+        page.grid.restoreViewport()
         child.contentView = column([header, line(), content.flex(.vertical)])
         updateFloatingTitle(page, child)
         child.center()

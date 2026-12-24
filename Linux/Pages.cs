@@ -221,12 +221,14 @@ internal static class ResultsGrid
 
 internal sealed class ResultsPane : ContentControl
 {
-    internal DataGrid Grid { get; } = ResultsGrid.Create();
+    internal DataGrid Grid { get; private set; } = ResultsGrid.Create();
     private DbObject? target;
     private DataTable? columns;
     private readonly SelectableTextBlock text = new() { Margin = new Thickness(16), TextWrapping = TextWrapping.Wrap };
     private readonly ScrollViewer note;
     private DataTable? displayed;
+    internal long ResultBytes => ResultMemory.Estimate(displayed);
+    internal bool IsExporting { get; private set; }
     internal readonly Button Export = PageUi.Button("导出", "仅导出当前结果集或当前页已显示的记录", PageUi.Blue);
     internal readonly ComboBox Format = PageUi.Picker(118, "CSV 表格", "CSV 数据库", "JSON", "SQL");
     internal readonly TextBlock Status = PageUi.Label();
@@ -240,9 +242,16 @@ internal sealed class ResultsPane : ContentControl
         ToolTip.SetTip(Format, "CSV 表格会处理可能被识别为公式的内容。CSV 数据库保留原值，适合再导入。\nSQL 导出为 INSERT 语句，自定义查询的目标表为 exported_data。");
         Export.Click += async (_, _) =>
         {
-            if (displayed == null || TopLevel.GetTopLevel(this) is not Window owner) return;
+            if (IsExporting || displayed == null || TopLevel.GetTopLevel(this) is not Window owner) return;
+            IsExporting = true;
+            Export.IsEnabled = false;
             try { await ResultsGrid.ExportAsync(owner, displayed, kind, target, columns, (string)Format.SelectedItem!); }
-            catch (Exception error) { await Dialogs.AlertAsync(owner, "导出失败", error.Message); }
+            catch (Exception error) { if (owner.IsVisible) await Dialogs.AlertAsync(owner, "导出失败", error.Message); }
+            finally
+            {
+                IsExporting = false;
+                Export.IsEnabled = displayed is { Columns.Count: > 0 };
+            }
         };
     }
 
@@ -256,6 +265,8 @@ internal sealed class ResultsPane : ContentControl
     internal void Message(string message, string summary, bool error = false)
     {
         displayed = null;
+        columns = null;
+        target = null;
         Grid.ItemsSource = null;
         Grid.Columns.Clear();
         Export.IsEnabled = Format.IsEnabled = false;
@@ -263,6 +274,15 @@ internal sealed class ResultsPane : ContentControl
         text.Foreground = error ? PageUi.Red : PageUi.Muted;
         Content = note;
         Summary(summary, text.Foreground);
+    }
+
+    internal void ReleaseGrid()
+    {
+        var previous = displayed;
+        Message("已释放后台缓存。点击「刷新」按原来的页码和筛选条件重新读取。", "已释放缓存");
+        // A detached DataGrid can keep recycled rows alive even after clearing ItemsSource.
+        Grid = ResultsGrid.Create();
+        previous?.Clear();
     }
 
     internal void Display(DataTable data, DataTable? fields = null, int offset = 0, DbObject? table = null)
@@ -306,6 +326,8 @@ internal sealed class QueryPage : UserControl
     }
     public event Action? DirtyChanged;
     public event Action? Executed;
+    public event Action? ResultsLoaded;
+    internal long ResultBytes => results.Sum(result => ResultMemory.Estimate(result.Data));
     public event Action<string>? HistoryRequested;
     public bool IsRunning => job != null;
 
@@ -440,6 +462,8 @@ internal sealed class QueryPage : UserControl
             Message("正在执行查询。按 Esc 可请求停止。", "正在运行…");
             timer.Restart();
             results = await db.QueryAsync(schema, sql, Limits[limit.SelectedIndex], source.Token);
+            source.Token.ThrowIfCancellationRequested();
+            ResultsLoaded?.Invoke();
             if (!plan) Executed?.Invoke();
             duration = $"{timer.Elapsed.TotalSeconds:0.000} 秒";
             if (results.Count == 0) { Message("执行成功", duration); return; }
@@ -533,11 +557,27 @@ internal sealed class TablePage : UserControl
     public bool IsRunning => job != null;
     public bool IsWriting { get; private set; }
     public event Action? DesignRequested;
+    public event Action? ResultsLoaded;
+    internal long ResultBytes => pane.ResultBytes + ResultMemory.Estimate(fields);
+    internal long LastUsed { get; private set; } = Stopwatch.GetTimestamp();
+
+    internal bool ReleaseCachedData()
+    {
+        if (mode != Tab.Data || IsRunning || pane.IsExporting || pane.Content != pane.Grid || pane.ResultBytes == 0)
+            return false;
+        fields = null;
+        pane.ReleaseGrid();
+        WireGrid();
+        UpdateButtons();
+        operations.IsEnabled = first.IsEnabled = previous.IsEnabled = next.IsEnabled = size.IsEnabled = false;
+        return true;
+    }
 
     public TablePage(DbSession db, DbObject obj)
     {
         this.db = db;
         this.obj = obj;
+        Loaded += (_, _) => LastUsed = Stopwatch.GetTimestamp();
         pane = new ResultsPane(db.Profile.Kind);
         ddl = SqlEditor.Create(db.Profile.Kind, true);
         string name = $"{obj.Schema}.{obj.Name}";
@@ -577,13 +617,7 @@ internal sealed class TablePage : UserControl
         duplicate.Click += async (_, _) => await WriteAsync(RowAction.Duplicate);
         delete.Click += async (_, _) => await WriteAsync(RowAction.Delete);
         import.Click += async (_, _) => await WriteAsync(RowAction.Import);
-        pane.Grid.SelectionChanged += (_, _) => UpdateSelection();
-        pane.Grid.DoubleTapped += async (_, e) =>
-        {
-            if (mode != Tab.Data || !mutations.IsVisible || !edit.IsEnabled) return;
-            if (e.Source is Control source && source.FindAncestorOfType<DataGridRow>() != null)
-                await WriteAsync(RowAction.Edit);
-        };
+        WireGrid();
         for (int i = 0; i < tabs.Length; i++)
         {
             var target = (Tab)i;
@@ -619,6 +653,17 @@ internal sealed class TablePage : UserControl
         UpdateButtons();
     }
 
+    private void WireGrid()
+    {
+        pane.Grid.SelectionChanged += (_, _) => UpdateSelection();
+        pane.Grid.DoubleTapped += async (_, e) =>
+        {
+            if (mode != Tab.Data || obj.IsView || db.Profile.ReadOnly || !edit.IsEnabled) return;
+            if (e.Source is Control source && source.FindAncestorOfType<DataGridRow>() != null)
+                await WriteAsync(RowAction.Edit);
+        };
+    }
+
     private void UpdateButtons()
     {
         for (int i = 0; i < tabs.Length; i++)
@@ -644,7 +689,7 @@ internal sealed class TablePage : UserControl
     private void UpdateSelection()
     {
         bool single = !IsRunning && mode == Tab.Data && pane.Grid.SelectedItems.Count == 1 &&
-            pane.Grid.SelectedItem is DataRow row && row.Table.ExtendedProperties["Omitted"] is not true;
+            pane.Grid.SelectedItem is DataRow row && !DbSession.RowOmitted(row);
         duplicate.IsEnabled = single;
         edit.IsEnabled = delete.IsEnabled = single && fields?.AsEnumerable().Any(r => $"{r[3]}" is "PRI" or "是") == true;
     }
@@ -805,6 +850,7 @@ internal sealed class TablePage : UserControl
         {
             job = null;
             UpdateButtons();
+            if (!token.IsCancellationRequested && pane.Content == pane.Grid) ResultsLoaded?.Invoke();
         }
     }
 

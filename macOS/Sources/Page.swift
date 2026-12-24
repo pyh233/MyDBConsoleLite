@@ -5,6 +5,7 @@ final class Page: NSObject {
     let session: Session
     var schema: String
     var name: String
+    var tabItem: (active: Bool, name: String, dirty: Bool, view: NSView, divider: NSView)?
     var savedID: String?
     var file: URL?
     var table: Relation?
@@ -33,6 +34,10 @@ final class Page: NSObject {
     var dirty = false
     var note = "就绪"
     var queryResults = [QueryResult]()
+    var lastViewed = ProcessInfo.processInfo.systemUptime
+    var cachedBytes: Int {
+        editor == nil ? result.estimatedBytes : queryResults.reduce(0) { $0 + $1.estimatedBytes }
+    }
     var lastSQL = ""
     var lastDuration = ""
     var editorSplit = NSSplitView()
@@ -79,7 +84,10 @@ final class Page: NSObject {
             }
         }
     }
-    func stop() { if let job { session.cancel(job); setNote("正在取消…") } }
+    func stop() {
+        designer?.cancelDetails()
+        if let job { session.cancel(job); setNote("正在取消…") }
+    }
     func refresh() {
         if let designer { designer.reload() }
         else if let table {
@@ -172,8 +180,12 @@ final class Page: NSObject {
         }
         app.activate(self)
         queryResults.removeAll(); result = QueryResult()
+        results.removeAllItems(); results.addItem(withTitle:"结果")
+        lastSQL = ""
         feedback.stringValue = ""
-        showMessage("已切换到 \(schema)，请重新执行查询。")
+        let notice = "已切换到 \(schema)，请重新执行查询。"
+        setNote(notice)
+        showMessage(notice)
     }
     func transaction() {
         let menu = NSMenu()
@@ -205,8 +217,8 @@ final class Page: NSObject {
         let k = session.profile.kind, ns = schema, s = session
         let maxRows = [500,1000,5000,10000][max(0,limit.indexOfSelectedItem)]
         lastSQL = statements.joined(separator:";\n")
-        if app.history.count >= 100 { app.history.removeLast() }
         if lastSQL.utf8.count <= 100_000 {
+            if app.history.count >= 100 { app.history.removeLast() }
             app.history.insert((Date().formatted(date:.omitted,time:.standard),s.profile.id,ns,lastSQL),at:0)
         }
         feedback.stringValue = "正在运行…"
@@ -219,7 +231,7 @@ final class Page: NSObject {
                 try s.ensureRunning()
                 do {
                     let r = try db.run(sql,limit:maxRows)
-                    let weight = r.rows.reduce(0) { $0 + $1.reduce(0) { $0 + ($1?.utf8.count ?? 0) + 16 } }
+                    let weight = r.estimatedBytes
                     total += weight
                     if total > 40_000_000 || list.count >= 30 { list.removeAll(); total = weight }
                     list.append(r)
@@ -236,6 +248,7 @@ final class Page: NSObject {
             self.results.removeAllItems()
             self.results.addItems(withTitles:all.indices.map { "结果 \(statements.count-all.count+$0+1)" })
             self.results.selectItem(at:all.count-1); self.changeResult()
+            self.app.trimTableCache()
             if self.lastSQL.range(of:#"(?i)\b(CREATE|DROP|ALTER)\s+(SCHEMA|DATABASE)\b"#,options:.regularExpression) != nil, let root = self.app.root(s.profile.id) {
                 self.app.refreshRoot(root)
             } else if self.lastSQL.range(of:#"(?i)\b(CREATE|DROP|ALTER|RENAME)\b"#,options:.regularExpression) != nil,
@@ -243,6 +256,8 @@ final class Page: NSObject {
         }
     }
     func showMessage(_ text:String,error:Bool = false) {
+        // A hidden grid can still receive the result toolbar's Copy action.
+        grid.clearRows()
         grid.isHidden = true; msgScroll.isHidden = false
         message.string = text; message.textColor = error ? .systemRed:Ink.sub
         message.scrollToBeginningOfDocument(nil)

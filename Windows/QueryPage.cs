@@ -30,7 +30,10 @@ internal sealed class QueryPage : UserControl
 
     internal bool IsRunning => current != null;
     public event Action? DirtyChanged;
-    public event Action<string>? Executed;
+    internal long ResultBytes => results.Sum(result => ResultMemory.Estimate(result.Data));
+    internal bool IsExporting { get; private set; }
+    internal event Action? ResultsLoaded;
+    internal event Action? TargetActivated;
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string Sql { get => editor.Text; set => editor.Text = value; }
@@ -64,12 +67,16 @@ internal sealed class QueryPage : UserControl
             e.SuppressKeyPress = true;
             await RunAsync();
         };
-        editor.Enter += (_, _) => ShowPosition();
+        editor.Enter += (_, _) =>
+        {
+            TargetActivated?.Invoke();
+            ShowPosition();
+        };
         string context = session.Profile.Name + (schema.Length == 0 ? "" : $"  /  {schema}");
         if (session.Profile.ReadOnly) context += "  ·  只读";
         var connection = new PageStyle.InfoLabel
         {
-            Text = context, ToolTipText = context, ForeColor = PageStyle.Muted
+            Text = context, ToolTipText = context + "。同一连接的查询选项卡共享事务。", ForeColor = PageStyle.Muted
         };
         limit.SelectedIndex = 1;
         limit.Alignment = ToolStripItemAlignment.Right;
@@ -79,7 +86,13 @@ internal sealed class QueryPage : UserControl
         run.Click += async (_, _) => await RunAsync();
         stop.Click += (_, _) => Stop();
         stop.Enabled = false;
-        export.Click += (_, _) => GridTools.Export(grid, session.Profile.Kind);
+        export.Click += (_, _) =>
+        {
+            if (IsExporting || current != null) return;
+            IsExporting = true;
+            try { GridTools.Export(grid, session.Profile.Kind); }
+            finally { IsExporting = false; }
+        };
         export.Alignment = ToolStripItemAlignment.Right;
 
         var explain = PageStyle.Button("解释", "查看查询执行计划，不执行分析", PageStyle.Blue);
@@ -149,7 +162,8 @@ internal sealed class QueryPage : UserControl
 
     public async Task RunAsync(bool explain = false)
     {
-        if (current != null || Disposing || IsDisposed) return;
+        if (current != null || IsExporting || Disposing || IsDisposed) return;
+        TargetActivated?.Invoke();
         string sql = editor.SelectionLength > 0 ? editor.SelectedText : Sql;
         if (explain)
         {
@@ -171,6 +185,7 @@ internal sealed class QueryPage : UserControl
             }
             string preview = sql.Length <= 500 ? sql : sql[..500] + "…";
             string prompt = $"连接  {session.Profile.Name}  /  {schema}\n\n" +
+                "同一连接的查询选项卡共享事务。提交或回滚会影响其他选项卡的未提交修改。\n" +
                 $"以下 SQL 可能更改数据、结构或连接设置。确认运行吗？\n\n{preview}";
             if (MessageBox.Show(this, prompt, "确认执行 SQL", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes || IsDisposed) return;
@@ -188,14 +203,14 @@ internal sealed class QueryPage : UserControl
             var completed = await session.QueryAsync(schema, sql, max, source.Token);
             if (IsDisposed || Disposing) return;
             duration = $"{timer.Elapsed.TotalSeconds:0.000} 秒";
-            Executed?.Invoke(sql);
-            if (IsDisposed || Disposing) return;
             if (completed.Count == 0)
             {
                 ShowMessage("执行成功", duration);
                 return;
             }
             results = completed;
+            ResultsLoaded?.Invoke();
+            if (IsDisposed || Disposing) return;
             for (int i = 0; i < results.Count; i++) selector.Items.Add($"结果 {i + 1} / {results.Count}");
             selector.Enabled = results.Count > 1;
             selector.Visible = true;

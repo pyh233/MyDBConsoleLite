@@ -248,22 +248,79 @@ internal static class GridTools
             "导出原始 CSV", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         string file = dialog.FileName;
+        int format = dialog.FilterIndex;
+        using var source = new CancellationTokenSource();
+        using var progress = new Form
+        {
+            Text = "正在导出", ClientSize = new Size(390, 96), FormBorderStyle = FormBorderStyle.FixedDialog,
+            AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96, 96),
+            ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false,
+            StartPosition = FormStartPosition.CenterParent
+        };
+        var label = new Label
+        {
+            Text = Path.GetFileName(file), UseMnemonic = false, AutoEllipsis = true,
+            Location = new Point(18, 16), Size = new Size(352, 24)
+        };
+        var bar = new ProgressBar { Style = ProgressBarStyle.Marquee, Location = new Point(18, 52), Size = new Size(252, 20) };
+        var cancel = new Button { Text = "取消", Location = new Point(285, 47), Size = new Size(86, 30) };
+        progress.Controls.AddRange([label, bar, cancel]);
+        Exception? failure = null;
+        bool finished = false;
+        cancel.Click += (_, _) => progress.Close();
+        progress.CancelButton = cancel;
+        progress.FormClosing += (_, e) =>
+        {
+            if (finished) return;
+            e.Cancel = true;
+            source.Cancel();
+            cancel.Enabled = false;
+            label.Text = "正在取消…";
+        };
+        // Keep the source view stable during export, including its current sort order.
+        progress.Shown += async (_, _) =>
+        {
+            try
+            {
+                await Task.Run(() => ExportFile(file, format, data, kind, table, fields, source.Token));
+            }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
+            catch (Exception error) { failure = error; }
+            finally
+            {
+                finished = true;
+                progress.Close();
+            }
+        };
+        progress.ShowDialog(grid);
+        if (failure != null) MessageBox.Show(grid, failure.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    private static void ExportFile(string file, int format, DataTable data, DbKind kind,
+        DbObject? table, DataTable? fields, CancellationToken ct)
+    {
+        bool replace = File.Exists(file);
         string temporary = Path.Combine(Path.GetDirectoryName(file)!, Path.GetRandomFileName());
+        bool created = false;
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                switch (dialog.FilterIndex)
+            {
+                created = true;
+                switch (format)
                 {
-                    case 2: Transfer.WriteJson(stream, data); break;
-                    case 3: Transfer.WriteSql(stream, data, kind, table, fields); break;
-                    default: Transfer.WriteCsv(stream, data, dialog.FilterIndex == 1); break;
+                    case 2: Transfer.WriteJson(stream, data, ct); break;
+                    case 3: Transfer.WriteSql(stream, data, kind, table, fields, ct); break;
+                    default: Transfer.WriteCsv(stream, data, format == 1, ct); break;
                 }
-            File.Move(temporary, file, true);
+            }
+            ct.ThrowIfCancellationRequested();
+            File.Move(temporary, file, replace);
+            created = false;
         }
-        catch (Exception error)
+        finally
         {
-            try { File.Delete(temporary); } catch (IOException) { }
-            MessageBox.Show(grid, error.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (created) File.Delete(temporary);
         }
     }
 }

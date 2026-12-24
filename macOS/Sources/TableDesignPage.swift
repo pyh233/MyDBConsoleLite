@@ -179,6 +179,14 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
         updateTools()
     }
 
+    func cancelDetails() {
+        if let job = detailJob {
+            detailRequest = UUID()
+            page?.session.cancel(job)
+            detailJob = nil
+        }
+    }
+
     @objc private func switchSection() {
         window?.makeFirstResponder(nil)
         let section = sections.selectedSegment
@@ -188,7 +196,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
         previewPane.isHidden = section != 6
         updateTools()
         guard let page, ready else { return }
-        if let job = detailJob { page.session.cancel(job); detailJob = nil }
+        cancelDetails()
         switch section {
         case 0:
             setHint(readOnly ? "只读连接  ·  \(original.count) 个字段" :

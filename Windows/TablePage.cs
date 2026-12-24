@@ -44,6 +44,27 @@ internal sealed partial class TablePage : UserControl
     private int PageSize => int.Parse((string)sizePicker.SelectedItem!);
     public DataGridView? CurrentGrid => grid.ColumnCount > 0 && loading is null && tab != Tab.Ddl ? grid : null;
 
+    internal event Action? DataLoaded;
+    internal bool IsExporting { get; private set; }
+    internal long ResultBytes => ResultMemory.Estimate(grid.DataSource as DataTable) + ResultMemory.Estimate(fields);
+
+    internal bool ReleaseCachedPage()
+    {
+        if (tab != Tab.Data || loading != null || IsWriting || IsExporting || IsDisposed || Disposing ||
+            grid.IsCurrentCellInEditMode || grid.DataSource is not DataTable)
+            return false;
+        // No implicit re-query on activation. Keep the filter, offset, page size and tab.
+        fields = null;
+        nextOffset = null;
+        grid.DataSource = null;
+        grid.Columns.Clear();
+        ShowText("已释放后台表格数据。页码和筛选条件已保留，点击“刷新”可重新读取。", true);
+        errorText.ForeColor = PageStyle.Muted;
+        SetStatus("缓存已释放，点击刷新重新读取");
+        UpdateButtons();
+        return true;
+    }
+
     public TablePage(DbSession session, DbObject obj)
     {
         this.session = session;
@@ -83,7 +104,21 @@ internal sealed partial class TablePage : UserControl
             SetStatus("正在停止…");
             _ = loading.CancelAsync();
         };
-        export.Click += (_, _) => GridTools.Export(grid, session.Profile.Kind, tab == Tab.Data && !obj.IsView ? obj : null, tab == Tab.Data ? fields : null);
+        export.Click += (_, _) =>
+        {
+            if (IsExporting || CurrentGrid == null) return;
+            IsExporting = true;
+            try
+            {
+                GridTools.Export(grid, session.Profile.Kind, tab == Tab.Data && !obj.IsView ? obj : null,
+                    tab == Tab.Data ? fields : null);
+            }
+            finally
+            {
+                IsExporting = false;
+                if (!IsDisposed && !Disposing) DataLoaded?.Invoke();
+            }
+        };
         copy.Click += (_, _) =>
         {
             try
@@ -123,14 +158,14 @@ internal sealed partial class TablePage : UserControl
 
     public Task ReloadAsync()
     {
-        if (loading != null || IsDisposed || Disposing) return Task.CompletedTask;
+        if (loading != null || IsExporting || IsDisposed || Disposing) return Task.CompletedTask;
         fields = null;
         return LoadPageAsync(offset);
     }
 
     private async Task LoadPageAsync(int target)
     {
-        if (loading != null || IsDisposed || Disposing) return;
+        if (loading != null || IsExporting || IsDisposed || Disposing) return;
         using var source = new CancellationTokenSource();
         loading = source;
         var token = source.Token;
@@ -201,7 +236,11 @@ internal sealed partial class TablePage : UserControl
         finally
         {
             loading = null;
-            if (!IsDisposed && !Disposing) UpdateButtons();
+            if (!IsDisposed && !Disposing)
+            {
+                UpdateButtons();
+                if (ResultBytes > 0) DataLoaded?.Invoke();
+            }
         }
     }
 
@@ -216,7 +255,11 @@ internal sealed partial class TablePage : UserControl
         grid.Visible = false;
         ddl.Visible = !error;
         errorText.Visible = error;
-        if (error) errorText.Text = text;
+        if (error)
+        {
+            errorText.ForeColor = PageStyle.Red;
+            errorText.Text = text;
+        }
         else ddl.Text = text;
         document.Visible = true;
     }

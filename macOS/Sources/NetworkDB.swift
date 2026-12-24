@@ -6,7 +6,7 @@ private final class NetworkRows {
     let postgres: Bool
     let limit: Int
     var value = QueryResult()
-    private var bytes = 0
+    private(set) var bytes = 0
 
     init(postgres: Bool, limit: Int) {
         self.postgres = postgres
@@ -25,20 +25,23 @@ private final class NetworkRows {
             }
             return true
         }
-        if value.rows.count >= limit || bytes >= 32_000_000 {
+        let rowCost = 32 + fields.count * MemoryLayout<String?>.stride
+        if value.rows.count >= limit || bytes + rowCost > QueryResult.byteLimit {
             value.truncated = true
-            if bytes >= 32_000_000 { value.message = "结果超过 32 MB，已限制显示" }
+            if bytes + rowCost > QueryResult.byteLimit { value.message = "结果超过 32 MB，已限制显示" }
             return false
         }
-        bytes += 32 + fields.count * MemoryLayout<String?>.stride
+        bytes += rowCost
         let row = fields.map { field -> String? in
             guard let ptr = field.bytes else { return nil }
             let size = field.count
-            let cost = field.binary && !postgres ? size * 2 : size
-            if size > 1_048_576 || bytes + cost > 32_000_000 {
+            let cost = field.binary ? 2 + (postgres ? size : size * 2) : size
+            if size > QueryResult.fieldLimit || bytes + cost > QueryResult.byteLimit {
                 value.truncated = true
                 value.message = "包含过大的字段，已限制显示"
-                return "⟨\(size) bytes⟩"
+                let placeholder = "⟨\(size) bytes⟩"
+                bytes += placeholder.utf8.count
+                return placeholder
             }
             bytes += cost
             guard field.binary else { return text(ptr, size) }
@@ -51,6 +54,7 @@ private final class NetworkRows {
 }
 
 class NetworkConnection: SQLConnection {
+    var checkCancellation: (() throws -> Void)?
     private let postgres: Bool
     private let state = NSCondition()
     private var handle: OpaquePointer?
@@ -93,6 +97,7 @@ class NetworkConnection: SQLConnection {
         guard !sql.utf8.contains(0) else { throw DBError("SQL 中不能包含空字符") }
         let db = try begin()
         defer { finish() }
+        try checkCancellation?()
         let result = NetworkRows(postgres: postgres, limit: limit)
         var error = [CChar](repeating: 0, count: 4096)
         let capacity = error.count
@@ -106,6 +111,7 @@ class NetworkConnection: SQLConnection {
             throw DBError(String(cString: error).trimmingCharacters(in: .whitespacesAndNewlines))
         }
         result.value.affected = Int(affected)
+        result.value.estimatedBytes = result.bytes + result.value.columns.reduce(0) { $0 + 16 + $1.utf8.count }
         return result.value
     }
 

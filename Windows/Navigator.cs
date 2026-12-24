@@ -201,24 +201,25 @@ internal sealed partial class MainForm
         finally { loading.Remove(root); }
     }
 
-    private readonly Dictionary<TreeNode, Task> schemaLoads = [];
+    private readonly Dictionary<TreeNode, (Task Read, CancellationTokenSource Source)> schemaLoads = [];
 
     private async Task LoadSchemaAsync(TreeNode node)
     {
-        if (schemaLoads.TryGetValue(node, out var pending)) { await pending; return; }
+        if (schemaLoads.TryGetValue(node, out var pending)) { await pending.Read; return; }
         if (node.Tag is not Target t || !sessions.TryGetValue(t.Id, out var db)) return;
-        var task = ReadObjectsAsync(node, t, db);
-        schemaLoads.Add(node, task);
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        var task = ReadObjectsAsync(node, t, db, source.Token);
+        schemaLoads.Add(node, (task, source));
         try { await task; }
         finally { schemaLoads.Remove(node); }
     }
 
-    private async Task ReadObjectsAsync(TreeNode node, Target t, DbSession db)
+    private async Task ReadObjectsAsync(TreeNode node, Target t, DbSession db, CancellationToken token)
     {
         try
         {
-            var list = await db.ObjectsAsync(t.Schema, closing.Token);
-            if (node.TreeView == null || closing.IsCancellationRequested || sessions.GetValueOrDefault(t.Id) != db) return;
+            var list = await db.ObjectsAsync(t.Schema, token);
+            if (node.TreeView == null || token.IsCancellationRequested || sessions.GetValueOrDefault(t.Id) != db) return;
             objects[(t.Id, t.Schema)] = list;
             FillSchema(node, list);
         }
@@ -291,6 +292,8 @@ internal sealed partial class MainForm
 
     private void ResetRoot(TreeNode root, Guid id)
     {
+        foreach (TreeNode schema in root.Nodes)
+            if (schemaLoads.TryGetValue(schema, out var pending)) _ = pending.Source.CancelAsync();
         root.Nodes.Clear();
         foreach (var key in objects.Keys.Where(k => k.Item1 == id).ToArray()) objects.Remove(key);
     }

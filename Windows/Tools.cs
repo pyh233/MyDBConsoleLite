@@ -75,7 +75,7 @@ internal sealed partial class MainForm
         split.Panel1.Controls.Add(grid);
         split.Panel2.Controls.Add(code);
         var open = PageStyle.Button("打开查询", "在新标签页中打开，不运行 SQL", PageStyle.Blue);
-        var bar = PageStyle.Bar(open, new ToolStripLabel("仅保留本次连接中最近 100 条成功的查询，断开后清空。"));
+        var bar = PageStyle.Bar(open, new ToolStripLabel("仅保留本次连接中最近的成功查询，最多 100 条、合计 52 万字符，断开后清空。"));
         open.Click += (_, _) => dialog.DialogResult = DialogResult.OK;
         grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0) dialog.DialogResult = DialogResult.OK; };
         grid.CurrentCellChanged += (_, _) => code.Text = (grid.CurrentRow?.DataBoundItem as HistoryItem)?.Sql ?? "";

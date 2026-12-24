@@ -60,10 +60,21 @@ internal sealed partial class MainForm : Form
         sidebar.Panel1.Padding = new Padding(5, 0, 3, 3);
         var filter = new Panel { Dock = DockStyle.Top, Height = 42, Padding = new Padding(6, 7, 6, 5) };
         filter.Controls.Add(search);
-        search.TextChanged += (_, _) =>
+        var searchDelay = new System.Windows.Forms.Timer { Interval = 180 };
+        void UpdateTree()
         {
+            searchDelay.Stop();
             foreach (var pair in objects)
                 if (SchemaNode(pair.Key.Item1, pair.Key.Item2) is TreeNode node) FillSchema(node, pair.Value);
+        }
+        searchDelay.Tick += (_, _) => UpdateTree();
+        Disposed += (_, _) => searchDelay.Dispose();
+        search.TextChanged += (_, _) =>
+        {
+            searchDelay.Stop();
+            // Clearing the filter must reveal targets synchronously for navigation.
+            if (search.TextLength == 0) UpdateTree();
+            else searchDelay.Start();
         };
         sidebar.Panel1.Controls.AddRange([tree, filter]);
         sidebar.Panel2.Controls.Add(area);

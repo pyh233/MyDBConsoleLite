@@ -87,8 +87,7 @@ internal sealed partial class MainWindow
         profiles.SelectedIndex = index;
         if (db == null) await ChangeConnectionAsync(null);
         if (db == null || db.Profile.Id != favorite.Connection || closed) return;
-        await ShowInNavigationAsync(db, favorite.Schema, favorite);
-        if (db?.Profile.Id != favorite.Connection || Schema != favorite.Schema) return;
+        if (!await ShowInNavigationAsync(db, favorite.Schema, favorite)) return;
         if (favorite.Kind == FavoriteKind.Tables) await ShowTablesAsync();
         else if (items.SelectedItem is ListBoxItem { Tag: DbObject or SavedQuery }) OpenItem();
     }
@@ -104,10 +103,10 @@ internal sealed partial class MainWindow
         await ShowInNavigationAsync(session, doc.Schema, reference);
     }
 
-    private async Task ShowInNavigationAsync(DbSession session, string schema, Favorite? target)
+    private async Task<bool> ShowInNavigationAsync(DbSession session, string schema, Favorite? target)
     {
         search.Text = "";
-        category = target?.Kind switch
+        string group = target?.Kind switch
         {
             FavoriteKind.Table or FavoriteKind.Tables => "表",
             FavoriteKind.View => "视图",
@@ -117,20 +116,22 @@ internal sealed partial class MainWindow
         {
             profiles.Focus();
             status.Text = "已定位到连接  ·  " + session.Profile.Name;
-            return;
+            return false;
         }
         if (!schemas.Items.Contains(schema)) throw new InvalidOperationException($"未找到数据库或模式「{schema}」。");
+        category = group;
         switching = true;
         try { schemas.SelectedItem = schema; }
         finally { switching = false; }
-        await LoadAsync();
-        if (closed || db != session || Schema != schema) return;
+        if (catalogSchema == schema) RenderItems();
+        else if (!await LoadAsync()) return false;
+        if (closed || db != session || Schema != schema || category != group || !string.IsNullOrEmpty(search.Text)) return false;
 
         if (target == null || target.Kind == FavoriteKind.Tables)
         {
             schemas.Focus();
             status.Text = target == null ? "已定位到当前库的查询列表，未保存的查询仅在编辑器中显示。" : "已定位到表列表。";
-            return;
+            return true;
         }
         var row = items.Items.OfType<ListBoxItem>().FirstOrDefault(item => item.Tag switch
         {
@@ -142,5 +143,6 @@ internal sealed partial class MainWindow
         items.SelectedItem = row;
         items.ScrollIntoView(row);
         items.Focus();
+        return true;
     }
 }
