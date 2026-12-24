@@ -4,18 +4,18 @@
 
 | 平台 | 下载安装包 | 免安装 |
 | --- | --- | --- |
-| Windows 10 / 11 · 64 位 | **[x64 安装程序](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-Windows-x64-Setup.exe)** | [x64 ZIP](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-Windows-x64.zip) |
-| Windows 10 · 32 位 | **[x86 安装程序](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-Windows-x86-Setup.exe)** | [x86 ZIP](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-Windows-x86.zip) |
-| Linux · x86_64 | **[通用 tar.gz](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-Linux-x64.tar.gz)** | 解压后可直接运行 |
-| macOS 13+ · Apple Silicon | **[arm64 DMG](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/MyDBConsoleLite-0.4.0-macOS-arm64.dmg)** | 拖入应用程序 |
+| Windows 10 / 11 · 64 位 | **[x64 安装程序](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-Windows-x64-Setup.exe)** | [x64 ZIP](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-Windows-x64.zip) |
+| Windows 10 · 32 位 | **[x86 安装程序](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-Windows-x86-Setup.exe)** | [x86 ZIP](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-Windows-x86.zip) |
+| Linux · x86_64 | **[通用 tar.gz](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-Linux-x64.tar.gz)** | 解压后可直接运行 |
+| macOS 13+ · Apple Silicon | **[arm64 DMG](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/MyDBConsoleLite-macOS-arm64.dmg)** | 拖入应用程序 |
 
-[查看最新版本](https://github.com/pyh233/MyDBConsoleLite/releases/latest)　·　[0.4.0 版本说明](https://github.com/pyh233/MyDBConsoleLite/releases/tag/v0.4.0)
+[查看最新版本](https://github.com/pyh233/MyDBConsoleLite/releases/latest)　·　[历史版本与发布说明](https://github.com/pyh233/MyDBConsoleLite/releases)
 
 ![macOS 版使用示例数据查看表字段、索引和统计信息](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.3.0/MyDBConsoleLite-macOS.png)
 
 *macOS 版界面，使用本地示例数据。Windows 与 Linux 的布局会略有不同。*
 
-## 安装 0.4.0
+## 安装最新版
 
 | 平台 | 操作 |
 | --- | --- |
@@ -26,15 +26,16 @@
 
 **检查更新**　macOS 在应用菜单里选择「检查更新」，Windows 和 Linux 在工具栏点击「检查更新」。客户端只在点击时访问 GitHub 的公开发布页，不会上传连接信息或下载执行安装程序。发现新版本后，可确认打开下载页。
 
-**核验下载**　签名和公证状态见对应版本的 Release 说明。下载后可在 macOS 用 `shasum -a 256 文件名`，Linux 用 `sha256sum 文件名`，Windows 用 `Get-FileHash 文件名 -Algorithm SHA256`，将结果与 [SHA256SUMS.txt](https://github.com/pyh233/MyDBConsoleLite/releases/download/v0.4.0/SHA256SUMS.txt) 逐字核对。对于附带 GitHub 构建证明的版本，也可运行 `gh attestation verify 文件名 --repo pyh233/MyDBConsoleLite`。临时签名或未签名的包可能触发系统安全提示。
+**核验下载**　签名和公证状态见对应版本的 Release 说明。下载后可在 macOS 用 `shasum -a 256 文件名`，Linux 用 `sha256sum 文件名`，Windows 用 `Get-FileHash 文件名 -Algorithm SHA256`，将结果与 [SHA256SUMS.txt](https://github.com/pyh233/MyDBConsoleLite/releases/latest/download/SHA256SUMS.txt) 逐字核对。对于附带 GitHub 构建证明的版本，也可运行 `gh attestation verify 文件名 --repo pyh233/MyDBConsoleLite`。临时签名或未签名的包可能触发系统安全提示。
 
 ### 在 Linux 上启动
 
 适用于使用 glibc 的 x86_64 桌面发行版。需要 X11 或 XWayland、Fontconfig、ICU、OpenSSL 等系统库和中文字体。依赖清单可参考 [Avalonia Linux 部署说明](https://docs.avaloniaui.net/docs/deployment/linux) 和 [.NET Linux 系统依赖](https://learn.microsoft.com/en-us/dotnet/core/install/linux-scripted-manual)。
 
 ```sh
-tar -xzf MyDBConsoleLite-0.4.0-Linux-x64.tar.gz
-cd MyDBConsoleLite-0.4.0-Linux-x64
+mkdir -p MyDBConsoleLite-Linux
+cd MyDBConsoleLite-Linux
+tar -xzf ../MyDBConsoleLite-Linux-x64.tar.gz --strip-components=1
 ./MyDBConsoleLite
 ```
 
@@ -56,6 +57,14 @@ ORDER BY total DESC;
 4. 点「保存」为查询取名。左侧的「查询」列出当前连接、当前库下保存在本机的语句，双击即可重新打开。要在其他电脑使用，请另存为 SQL 文件。
 
 Windows 和 Linux 的示例库位于内存，断开后重置。保存的查询会保留在本机。
+
+## 管理标签页
+
+右键点击标签标题，菜单作用于点击的标签。可以关闭当前页、其他页、右侧所有页或当前窗口的全部标签。有未保存的 SQL 或仍在运行的任务时会先提示。
+
+- **将选项卡移动到新窗口** 适合把两张表放在不同屏幕上。点「移回主窗口」或关闭独立窗口即可返回，原编辑器和查询结果会保留。
+- **添加到收藏夹** 可快速重开常用表、视图和已保存查询。收藏只记录对象位置，新的查询草稿需先手动保存。再次右键可取消收藏。
+- **在导航窗格中显示** 会在左侧展开对应连接，定位到表、视图或查询。macOS 也可以用 ⌥⌘L 定位，用 ⌘D 收藏。
 
 ## 功能对照
 
@@ -120,7 +129,7 @@ bash macOS/build.sh release
 bash macOS/Tools/package-macos.sh
 ```
 
-三个平台的打包脚本均将发布文件写到 `.build/release/`。驱动许可证和 MariaDB Connector/C 对应源码位于应用包的 `Contents/Resources/licenses/`。
+三个平台的打包脚本均将带版本号的文件写到 `.build/release/`。准备好所有平台后，运行 `python3 Shared/release.py` 核对版本、架构和文件内容，生成 `.build/verified/` 下供固定下载链接使用的文件和 SHA-256 清单。驱动许可证和 MariaDB Connector/C 对应源码位于应用包的 `Contents/Resources/licenses/`。
 
 ## 自动发布
 
