@@ -13,7 +13,6 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
         guard let console else { return .terminateNow }
         guard console.canClose(console.pages) else { return .terminateCancel }
-        if console.pages.contains(where:{$0.job != nil}), !ask("仍有任务正在执行","退出后将关闭所有数据库连接。",accept:"退出") { return .terminateCancel }
         console.sessions.values.forEach{$0.close()}
         return .terminateNow
     }
@@ -57,9 +56,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
         q.option("格式化 SQL",key:"f",mods:[.command,.option]){ c.current?.editor?.formatSQL() }
         q.split(); q.option("历史记录"){ c.showHistory() }
         q.option("刷新",key:"r"){ c.refresh() }
+        c.installFavoritesMenu(submenu("收藏夹"))
         let win = submenu("窗口")
-        win.option("最小化",key:"m"){ c.window.miniaturize(nil) }
-        win.option("缩放"){ c.window.zoom(nil) }
+        win.option("最小化",key:"m"){ (NSApp.mainWindow ?? c.window).miniaturize(nil) }
+        win.option("缩放"){ (NSApp.mainWindow ?? c.window).zoom(nil) }
         for (i,title) in [(-1,"上一个标签页"),(1,"下一个标签页")] {
             win.option(title,key:i == -1 ? "[":"]",mods:[.command,.shift]){
                 if let current = c.current, let index = c.pages.firstIndex(where:{$0 === current}) {

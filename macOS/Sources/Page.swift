@@ -52,7 +52,7 @@ final class Page: NSObject {
     }
     func setNote(_ text:String) {
         note = text
-        if app.current === self { app.status.stringValue = text; app.status.toolTip = text }
+        if app.mainPage === self { app.status.stringValue = text; app.status.toolTip = text }
     }
     func work<T>(_ action:@escaping (SQLConnection) throws -> T, done:@escaping (T)->Void) {
         guard job == nil else { NSSound.beep(); return }

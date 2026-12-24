@@ -27,7 +27,8 @@ final class Console: NSObject, NSWindowDelegate {
     var roots = [Node]()
     var sessions = [String:Session]()
     var pages = [Page]()
-    var current: Page?
+    var mainPage: Page?
+    var floating = [Page:NSWindow]()
     var selected: Node?
     var serialNumber = 0
     var demoOnOpen = false
@@ -170,8 +171,17 @@ final class Console: NSObject, NSWindowDelegate {
         else if let node = selected, let root = root(node.profile.id) { refreshRoot(root) }
     }
     func activate(_ page:Page?) {
+        if let page, let child = floating[page] {
+            updateFloatingTitle(page, child)
+            child.makeKeyAndOrderFront(nil)
+            return
+        }
+        if let page, !pages.contains(page) { return }
+        if let active = NSApp.mainWindow, floating.values.contains(active) {
+            window.makeKeyAndOrderFront(nil)
+        }
         body.subviews.forEach{$0.removeFromSuperview()}
-        current = page
+        mainPage = page
         if let page {
             body.fill(page.view)
             let p = page.session.profile
@@ -198,13 +208,19 @@ final class Console: NSObject, NSWindowDelegate {
     func renderTabs() {
         tabs.arrangedSubviews.forEach { tabs.removeArrangedSubview($0); $0.removeFromSuperview() }
         var chosen:NSView?
-        for page in pages {
-            let isActive = page === current
+        for (page,child) in floating { updateFloatingTitle(page,child) }
+        for page in mainPages {
+            let isActive = page === mainPage
             let name = (page.dirty ? "• " : "") + String(page.name.prefix(22))
             let title = button(name,page.designer != nil ? "square.and.pencil" : page.table == nil ? "doc.text":"tablecells",isActive ? Ink.blue:Ink.sub,tip:page.session.profile.name + " / " + page.name) { [weak self, weak page] in self?.activate(page) }
             let close = button("","xmark",Ink.sub,tip:"关闭  ⌘W") { [weak self,weak page] in if let page { self?.remove(page) } }
             close.image = symbol("xmark",Ink.sub,10)
             let tab = column([NSView().height(2).bg(isActive ? Ink.blue:.clear),row([title,close],2,5).height(34)]).bg(isActive ? .white : Ink.tab)
+            let menu = TabContextMenu(self,page)
+            tab.menu = menu
+            title.menu = menu
+            close.menu = menu
+            tab.arrangedSubviews.forEach { $0.menu = menu }
             tabs.addArrangedSubview(tab); tabs.addArrangedSubview(separator(36))
             if isActive { chosen = tab }
         }
@@ -213,7 +229,7 @@ final class Console: NSObject, NSWindowDelegate {
         if let chosen { tabs.scrollToVisible(chosen.frame) }
     }
     @objc private func revealActiveTab(_ notification:Notification) {
-        guard let current, let index = pages.firstIndex(where:{ $0 === current }),
+        guard let mainPage, let index = mainPages.firstIndex(of:mainPage),
               tabs.arrangedSubviews.indices.contains(index*2) else { return }
         tabs.scrollToVisible(tabs.arrangedSubviews[index*2].frame)
     }
@@ -223,18 +239,15 @@ final class Console: NSObject, NSWindowDelegate {
         menu.popUp(positioning:nil,at:NSEvent.mouseLocation,in:nil)
     }
     func add(_ page:Page) { pages.append(page); activate(page) }
-    func remove(_ page:Page) {
-        guard let index = pages.firstIndex(where:{$0 === page}), canClose([page]) else { return }
-        page.stop()
-        pages.remove(at:index)
-        if current === page { activate(pages.isEmpty ? nil:pages[min(index,pages.count-1)]) }
-        else { renderTabs() }
-    }
+    func remove(_ page:Page) { closePages([page]) }
     func canClose(_ candidates:[Page]) -> Bool {
-        let count = candidates.filter{$0.dirty}.count
-        return count == 0 || ask("放弃未保存的修改？","有 \(count) 个标签页有未保存的修改。",accept:"放弃修改",destructive:true)
+        let dirty = candidates.filter { $0.dirty }.count
+        let running = candidates.filter { $0.job != nil }.count
+        var warnings: [String] = []
+        if dirty > 0 { warnings.append("\(dirty) 个标签页的未保存修改将丢失。") }
+        if running > 0 { warnings.append("将请求停止 \(running) 个任务。已执行的数据库操作可能仍然有效。") }
+        return warnings.isEmpty || ask("确认关闭？", warnings.joined(separator:"\n"), accept:"继续关闭", destructive:true)
     }
-    func windowShouldClose(_ sender:NSWindow) -> Bool { NSApp.terminate(nil); return false }
     func launch(_ s:Session,_ schema:String,sql:String = "",title:String? = nil,savedID:String? = nil) -> Page {
         serialNumber += 1
         let p = Page(self,s,schema,title ?? "查询 \(serialNumber)")
@@ -257,6 +270,7 @@ final class Console: NSObject, NSWindowDelegate {
         add(page); page.loadTable()
     }
     func context() -> (Session,String)? {
+        if let page = current, floating[page] != nil { return (page.session,page.schema) }
         if let node = selected, let root = root(node.profile.id) {
             guard let s = sessions[node.profile.id], root.ready else { connect(root); return nil }
             return (s,node.schema ?? root.children.first?.title ?? "")

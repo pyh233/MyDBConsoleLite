@@ -47,8 +47,7 @@ internal sealed partial class MainForm
     {
         welcome.Visible = false;
         tabs.TabPages.Add(page);
-        tabs.SelectedTab = page;
-        ActivatedPage();
+        Present(page);
     }
 
     private void ActivatedPage()
@@ -59,20 +58,21 @@ internal sealed partial class MainForm
 
     private bool CanClose(Page[] pages)
     {
-        if (pages.Any(p => p.Body is TablePage { IsWriting: true }))
+        if (pages.FirstOrDefault(p => p.Body is TablePage { IsWriting: true }) is { } writing)
         {
-            Warn("记录正在写入。请等待操作完成，或点击停止后再关闭。");
+            Present(writing);
+            MessageBox.Show(OwnerOf(writing), "记录正在写入。请等待操作完成，或点击停止后再关闭。", "关闭选项卡");
             return false;
         }
-        if (pages.Any(p => p.Body is QueryPage { IsRunning: true }) &&
-            MessageBox.Show(this, "查询仍在运行。关闭页面会请求取消，已执行的修改可能仍然有效。是否继续？",
+        if (pages.FirstOrDefault(p => p.Body is QueryPage { IsRunning: true }) is { } running &&
+            MessageBox.Show(OwnerOf(running), "查询仍在运行。关闭页面会请求取消，已执行的修改可能仍然有效。是否继续？",
                 "关闭查询", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return false;
         foreach (var page in pages)
         {
             if (page.Body is not QueryPage { Dirty: true }) continue;
-            tabs.SelectedTab = page;
-            var answer = MessageBox.Show(this, $"是否保存对“{page.Title}”的修改？", "关闭查询",
+            Present(page);
+            var answer = MessageBox.Show(OwnerOf(page), $"是否保存对“{page.Title}”的修改？", "关闭查询",
                 MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             if (answer == DialogResult.Cancel || answer == DialogResult.Yes && !Save(page, false)) return false;
         }
@@ -81,11 +81,23 @@ internal sealed partial class MainForm
 
     private void ClosePage(Page? page)
     {
-        if (page != null && CanClose([page])) RemovePage(page);
+        if (page != null) ClosePages([page]);
+    }
+
+    private void ClosePages(Page[] pages)
+    {
+        // Do not discard a single tab until the whole selection has passed all prompts.
+        if (pages.Length == 0 || !CanClose(pages)) return;
+        foreach (var page in pages) RemovePage(page);
     }
 
     private void RemovePage(Page page)
     {
+        if (detached.Remove(page, out var window))
+        {
+            window.Dispose();
+            return;
+        }
         tabs.TabPages.Remove(page);
         page.Dispose();
         ActivatedPage();
@@ -125,12 +137,23 @@ internal sealed partial class MainForm
         if (!SelectDatabase(out var db, out var schema)) return;
         using var dialog = new OpenFileDialog { Filter = "SQL 文件|*.sql|所有文件|*.*" };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        try
-        {
-            string text = File.ReadAllText(dialog.FileName, new UTF8Encoding(false, true));
-            AddQuery(db, schema, text, Path.GetFileName(dialog.FileName), path: dialog.FileName);
-        }
+        try { OpenFile(db, schema, dialog.FileName); }
         catch (Exception error) { Warn(error.Message); }
+    }
+
+    private void OpenFile(DbSession db, string schema, string path)
+    {
+        if (FileTab(path) is { } page) { Present(page); return; }
+        string text = File.ReadAllText(path, new UTF8Encoding(false, true));
+        AddQuery(db, schema, text, Path.GetFileName(path), path: path);
+    }
+
+    private Page? FileTab(string path) => AllPages.FirstOrDefault(page =>
+        string.Equals(page.FilePath, path, StringComparison.OrdinalIgnoreCase));
+
+    private static Form OwnerOf(Page page)
+    {
+        return page.FindForm() ?? throw new InvalidOperationException("选项卡已关闭。");
     }
 
     private IEnumerable<SavedQuery> Saved(Target t) => store.Queries
@@ -140,8 +163,8 @@ internal sealed partial class MainForm
     {
         if (Saved(t).FirstOrDefault(q => q.Name == t.Query) is not { } saved ||
             !sessions.TryGetValue(t.Id, out var db)) return;
-        var tab = tabs.TabPages.Cast<Page>().FirstOrDefault(p => p.Body is QueryPage && p.Target == t);
-        if (tab != null) { tabs.SelectedTab = tab; ActivatedPage(); return; }
+        var tab = AllPages.FirstOrDefault(p => p.Body is QueryPage && p.Target == t);
+        if (tab != null) { Present(tab); return; }
         AddQuery(db, t.Schema, saved.Sql, saved.Name, saved.Name);
     }
 
@@ -153,7 +176,7 @@ internal sealed partial class MainForm
         try
         {
             store.Remove(q);
-            foreach (Page page in tabs.TabPages)
+            foreach (var page in AllPages.ToArray())
                 if (page.Target == t && page.Body is QueryPage editor)
                 {
                     page.Target = t with { Query = null };
@@ -168,7 +191,7 @@ internal sealed partial class MainForm
     {
         if (objects.TryGetValue((t.Id, t.Schema), out var list) && SchemaNode(t.Id, t.Schema) is { } node)
             FillSchema(node, list);
-        foreach (Page page in tabs.TabPages)
+        foreach (var page in AllPages.ToArray())
             if (page.Body is DataGridView && page.Target == new Target(t.Id, t.Schema, "查询"))
                 _ = Guard(() => RefreshListAsync(page));
     }
@@ -193,7 +216,9 @@ internal sealed partial class MainForm
                     {
                         FileName = page.Title, Filter = "SQL 文件|*.sql", DefaultExt = "sql", OverwritePrompt = true
                     };
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+                    if (dialog.ShowDialog(OwnerOf(page)) != DialogResult.OK) return false;
+                    if (FileTab(dialog.FileName) is { } other && other != page)
+                        throw new InvalidOperationException("该文件已在其他选项卡打开，请换一个文件名。");
                     File.WriteAllText(dialog.FileName, editor.Sql, new UTF8Encoding(false));
                     page.FilePath = dialog.FileName;
                 }
@@ -203,7 +228,7 @@ internal sealed partial class MainForm
             }
             else
             {
-                string? name = t.Query ?? ConnectionDialog.Prompt(this, "将查询保存到当前库的本地查询列表", page.Title)?.Trim();
+                string? name = t.Query ?? ConnectionDialog.Prompt(OwnerOf(page), "将查询保存到当前库的本地查询列表", page.Title)?.Trim();
                 if (string.IsNullOrWhiteSpace(name)) return false;
                 if (t.Query == null && Saved(t).Any(q => q.Name == name))
                 {
@@ -226,9 +251,9 @@ internal sealed partial class MainForm
     private async Task OpenObjectAsync(Target t)
     {
         if (t.Object == null || !sessions.TryGetValue(t.Id, out var db)) return;
-        var existing = tabs.TabPages.Cast<Page>().FirstOrDefault(p => p.Body is TablePage &&
+        var existing = AllPages.FirstOrDefault(p => p.Body is TablePage &&
             p.Target.Id == t.Id && p.Target.Schema == t.Schema && p.Target.Object?.Name == t.Object.Name);
-        if (existing != null) { tabs.SelectedTab = existing; ActivatedPage(); return; }
+        if (existing != null) { Present(existing); return; }
         var body = new TablePage(db, t.Object);
         AddPage(new Page(db, t, t.Object.Name, body));
         await body.ReloadAsync();
@@ -238,7 +263,7 @@ internal sealed partial class MainForm
     {
         if (!SelectDatabase(out var db, out var schema)) return;
         var target = new Target(db.Profile.Id, schema, group);
-        var page = tabs.TabPages.Cast<Page>().FirstOrDefault(p => p.Target == target && p.Body is DataGridView);
+        var page = AllPages.FirstOrDefault(p => p.Target == target && p.Body is DataGridView);
         if (page == null)
         {
             var grid = GridTools.Create();
@@ -255,7 +280,7 @@ internal sealed partial class MainForm
             };
             AddPage(page);
         }
-        else { tabs.SelectedTab = page; ActivatedPage(); }
+        else Present(page);
         _ = Guard(() => RefreshListAsync(page));
     }
 

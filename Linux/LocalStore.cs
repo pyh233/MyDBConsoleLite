@@ -4,13 +4,18 @@ using System.Text.Json.Serialization.Metadata;
 namespace MyDBConsoleLite;
 
 internal sealed record SavedQuery(Guid Connection, string Schema, string Name, string Sql);
+internal enum FavoriteKind { Table, View, Query, Tables }
+internal sealed record Favorite(Guid Connection, string Schema, FavoriteKind Kind, string Name);
 
 internal sealed class LocalStore
 {
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const UnixFileMode PrivateFolder = PrivateFile | UnixFileMode.UserExecute;
 
-    private sealed record Workspace(List<Profile> Entries, List<SavedQuery> Queries);
+    private sealed record Workspace(List<Profile> Entries, List<SavedQuery> Queries)
+    {
+        public List<Favorite> Favorites { get; init; } = [];
+    }
 
     // 仅保留是否使用密钥环的标记。
     private static readonly JsonSerializerOptions Json = new()
@@ -31,6 +36,7 @@ internal sealed class LocalStore
 
     public IReadOnlyList<Profile> Entries => state.Entries;
     public IReadOnlyList<SavedQuery> Queries => state.Queries;
+    public IReadOnlyList<Favorite> Favorites => state.Favorites;
 
     public LocalStore()
     {
@@ -47,7 +53,9 @@ internal sealed class LocalStore
             state.Entries.Any(p => p == null || p.Id == Guid.Empty || !Enum.IsDefined(p.Kind) ||
                 p.Name == null || p.Host == null || p.User == null || p.Database == null) ||
             state.Entries.Select(p => p.Id).Distinct().Count() != state.Entries.Count ||
-            state.Queries.Any(q => q == null || q.Schema == null || q.Name == null || q.Sql == null))
+            state.Queries.Any(q => q == null || q.Schema == null || q.Name == null || q.Sql == null) ||
+            state.Favorites == null || state.Favorites.Any(f => f == null || f.Schema == null ||
+                f.Name == null || !Enum.IsDefined(f.Kind)))
             throw new InvalidDataException($"配置文件损坏，请检查 {path}");
     }
 
@@ -60,7 +68,10 @@ internal sealed class LocalStore
     });
 
     public void Remove(Guid id) => Commit(new(
-        Entries.Where(p => p.Id != id).ToList(), Queries.Where(q => q.Connection != id).ToList()));
+        Entries.Where(p => p.Id != id).ToList(), Queries.Where(q => q.Connection != id).ToList())
+    {
+        Favorites = Favorites.Where(f => f.Connection != id).ToList()
+    });
 
     public void Save(SavedQuery query) => Commit(state with
     {
@@ -68,8 +79,18 @@ internal sealed class LocalStore
             q.Schema != query.Schema || q.Name != query.Name), query]
     });
 
-    public void Remove(SavedQuery query) =>
-        Commit(state with { Queries = Queries.Where(q => q != query).ToList() });
+    public void Remove(SavedQuery query) => Commit(state with
+    {
+        Queries = Queries.Where(q => q != query).ToList(),
+        Favorites = Favorites.Where(f => f != new Favorite(query.Connection, query.Schema, FavoriteKind.Query, query.Name)).ToList()
+    });
+
+    public void Toggle(Favorite reference) => Commit(state with
+    {
+        Favorites = Favorites.Contains(reference)
+            ? Favorites.Where(f => f != reference).ToList()
+            : [.. Favorites, reference]
+    });
 
     private void Commit(Workspace next)
     {

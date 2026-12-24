@@ -176,7 +176,7 @@ internal sealed partial class MainForm
             if (first.TreeView == null || closing.IsCancellationRequested) return;
             first.Expand();
             if (first.Nodes.Count > 0) first.Nodes[0].Expand();
-            if (p.Id == Guid.Empty && tabs.TabCount == 0 && tree.SelectedNode == first)
+            if (p.Id == Guid.Empty && !AllPages.Any() && tree.SelectedNode == first)
             {
                 var page = AddQuery(db, schemas[0], """
                     SELECT order_no AS 订单号, name AS 客户, city AS 城市,
@@ -201,9 +201,20 @@ internal sealed partial class MainForm
         finally { loading.Remove(root); }
     }
 
+    private readonly Dictionary<TreeNode, Task> schemaLoads = [];
+
     private async Task LoadSchemaAsync(TreeNode node)
     {
-        if (node.Tag is not Target t || !sessions.TryGetValue(t.Id, out var db) || !loading.Add(node)) return;
+        if (schemaLoads.TryGetValue(node, out var pending)) { await pending; return; }
+        if (node.Tag is not Target t || !sessions.TryGetValue(t.Id, out var db)) return;
+        var task = ReadObjectsAsync(node, t, db);
+        schemaLoads.Add(node, task);
+        try { await task; }
+        finally { schemaLoads.Remove(node); }
+    }
+
+    private async Task ReadObjectsAsync(TreeNode node, Target t, DbSession db)
+    {
         try
         {
             var list = await db.ObjectsAsync(t.Schema, closing.Token);
@@ -220,7 +231,6 @@ internal sealed partial class MainForm
             }
             throw;
         }
-        finally { loading.Remove(node); }
     }
 
     private void FillSchema(TreeNode node, List<DbObject> list)
@@ -288,7 +298,7 @@ internal sealed partial class MainForm
     private async Task<bool> DisconnectAsync(TreeNode root)
     {
         if (root.Tag is not Target t || !sessions.TryGetValue(t.Id, out var db)) return true;
-        var pages = tabs.TabPages.Cast<Page>().Where(p => p.Target.Id == t.Id).ToArray();
+        var pages = AllPages.Where(p => p.Target.Id == t.Id).ToArray();
         if (!CanClose(pages)) return false;
         foreach (var page in pages) RemovePage(page);
         sessions.Remove(t.Id);
@@ -301,7 +311,7 @@ internal sealed partial class MainForm
 
     private async Task RemoveAsync(TreeNode root, Entry entry)
     {
-        if (MessageBox.Show(this, $"移除连接“{entry.Profile.Name}”及其本地保存的查询？数据库文件和服务器数据将保留。",
+        if (MessageBox.Show(this, $"移除连接“{entry.Profile.Name}”及其本地保存的查询和收藏？数据库文件和服务器数据将保留。",
             "移除连接", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if (!await DisconnectAsync(root)) return;
         if (closing.IsCancellationRequested) return;

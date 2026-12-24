@@ -80,7 +80,11 @@ internal sealed partial class MainWindow : Window
         edit.Click += (_, _) => Run(() => EditAsync(Selected));
         remove.Click += (_, _) => Run(RemoveAsync);
         var actions = Row(connect, edit, remove);
-        var groups = Row(Group("表"), Group("视图"), Group("查询"));
+        var groups = new WrapPanel
+        {
+            ItemSpacing = 3, LineSpacing = 3,
+            Children = { Group("表"), Group("视图"), Group("查询"), Group("收藏夹") }
+        };
         var side = new StackPanel { Spacing = 8, Margin = new Thickness(12, 14, 12, 6) };
         side.Children.Add(new TextBlock { Text = "连接", FontWeight = FontWeight.SemiBold });
         side.Children.Add(profiles);
@@ -157,7 +161,8 @@ internal sealed partial class MainWindow : Window
         });
         Closing += (_, e) =>
         {
-            if (confirmed || !NeedsConfirmation() && !background.Values.Any(w => w.Tabs.Any(NeedsConfirmation))) return;
+            if (confirmed || !NeedsConfirmation() && !background.Values.Any(w => w.Tabs.Any(NeedsConfirmation)) &&
+                !detached.Keys.Any(NeedsConfirmation)) return;
             e.Cancel = true;
             if (prompting) return;
             prompting = true;
@@ -173,6 +178,7 @@ internal sealed partial class MainWindow : Window
             closed = true;
             lifetime.Cancel();
             inspector.Display(null, null);
+            foreach (var tab in detached.Keys.ToArray()) CloseDetached(tab);
             foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
             if (db != null) _ = db.DisposeAsync();
             foreach (var workspace in background.Values)
@@ -207,6 +213,7 @@ internal sealed partial class MainWindow : Window
     private Button Group(string title)
     {
         var button = PageUi.Button(title, title == "查询" ? "保存在本机的查询" : title, PageUi.Blue);
+        button.Padding = new Thickness(6, 4);
         button.Click += (_, _) => { category = title; Inspect(null); RenderItems(); };
         return button;
     }
@@ -449,6 +456,8 @@ internal sealed partial class MainWindow : Window
         if (NeedsConfirmation() && !await ConfirmCloseAsync()) return false;
         busy = true;
         var old = db;
+        foreach (var tab in detached.Where(p => p.Value.Session == old).Select(p => p.Key).ToArray())
+            CloseDetached(tab);
         db = null;
         foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
         switching = true;
@@ -482,7 +491,8 @@ internal sealed partial class MainWindow : Window
 
     private void RenderItems()
     {
-        if (db == null || Schema.Length == 0) return;
+        if (category == "收藏夹") { RenderFavorites(); return; }
+        if (db == null || Schema.Length == 0) { items.ItemsSource = null; return; }
         string filter = search.Text?.Trim() ?? "";
         bool Fits(string s) => s.Contains(filter, StringComparison.OrdinalIgnoreCase);
         var data = new List<ListBoxItem>();
@@ -515,20 +525,24 @@ internal sealed partial class MainWindow : Window
         }
         else foreach (var obj in catalog.Where(o => o.IsView == (category == "视图") && (Fits(o.Name) || Fits(o.Comment))))
             Add(obj.Name, obj.Comment, obj);
+        object? prior = (items.SelectedItem as ListBoxItem)?.Tag;
         items.ItemsSource = data;
+        if (prior != null) items.SelectedItem = data.FirstOrDefault(item => Equals(item.Tag, prior));
         status.Text = $"{db.Profile.Name}   /   {Schema}   /   {category}    ·    {data.Count:N0} 项" +
             (category == "查询" && data.Count == 0 ? "    新建查询后可按 Ctrl+S 保存" : "");
     }
 
     private void OpenItem()
     {
-        if (db == null || items.SelectedItem is not ListBoxItem item) return;
+        if (items.SelectedItem is not ListBoxItem item) return;
+        if (item.Tag is Favorite favorite) { Run(() => OpenFavoriteAsync(favorite)); return; }
+        if (db == null) return;
         if (item.Tag is DbObject table) Run(() => OpenTableAsync(table));
         if (item.Tag is SavedQuery query)
         {
-            var tab = tabs.Items.OfType<TabItem>().FirstOrDefault(t => t.Tag is Document d &&
+            var tab = SessionTabs().FirstOrDefault(t => t.Tag is Document d &&
                 d.Schema == query.Schema && d.SavedName == query.Name);
-            if (tab != null) tabs.SelectedItem = tab;
+            if (tab != null) FocusTab(tab);
             else AddQuery(query.Sql, query.Name, query.Name);
         }
     }
@@ -557,6 +571,7 @@ internal sealed partial class MainWindow : Window
         close.Background = Brushes.Transparent;
         close.BorderThickness = new Thickness(0);
         tab.Header = Row(title, close);
+        tab.ContextMenu = TabMenu(tab);
         tabs.Items.Add(tab);
         tabs.SelectedItem = tab;
         welcome.IsVisible = false;
@@ -571,7 +586,7 @@ internal sealed partial class MainWindow : Window
         var page = new QueryPage(source, schema, sql);
         page.HistoryRequested += text =>
         {
-            if (source != db) return;
+            if (!ActivateSession(source)) return;
             if (schema != "") schemas.SelectedItem = schema;
             AddQuery(text, "历史查询", allowEmptySchema: allowEmptySchema);
         };
@@ -599,32 +614,36 @@ internal sealed partial class MainWindow : Window
         AddQuery(await reader.ReadToEndAsync(), files[0].Name);
     }
 
-    private async Task SaveAsync(bool file)
+    private async Task SaveAsync(bool file, TabItem? target = null)
     {
-        if (Active is not { Content: QueryPage query, Tag: Document doc } tab || db == null)
+        if ((target ?? Active) is not { Content: QueryPage query, Tag: Document doc } tab || SessionOf(tab) is not { } source)
             throw new InvalidOperationException("请先打开查询编辑器。");
+        var owner = detached.GetValueOrDefault(tab)?.Window ?? this;
         if (file)
         {
-            var destination = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            using var destination = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "保存 SQL 文件", DefaultExtension = "sql", SuggestedFileName = Path.GetFileNameWithoutExtension(doc.Title) + ".sql"
             });
             if (destination == null) return;
             await using var output = await destination.OpenWriteAsync();
             if (output.CanSeek) output.SetLength(0);
-            await output.WriteAsync(Encoding.UTF8.GetBytes(query.Sql));
+            string text = query.Sql;
+            await output.WriteAsync(Encoding.UTF8.GetBytes(text));
             await output.FlushAsync();
             status.Text = $"已导出 {destination.Name}";
-            if (doc.SavedName == null) query.Dirty = false;
+            if (doc.SavedName == null && text == query.Sql) query.Dirty = false;
             return;
         }
-        string? name = doc.SavedName ?? (await Dialogs.PromptAsync(this, "保存本地查询", doc.Title))?.Trim();
+        string? name = doc.SavedName ?? (await Dialogs.PromptAsync(owner, "保存本地查询", doc.Title))?.Trim();
         if (string.IsNullOrWhiteSpace(name)) return;
-        if (doc.SavedName == null && Queries(doc.Schema).Any(q => q.Name == name))
+        if (SessionOf(tab) != source) return;
+        if (doc.SavedName == null && store!.Queries.Any(q => q.Connection == source.Profile.Id && q.Schema == doc.Schema && q.Name == name))
             throw new InvalidOperationException("同名查询已存在，请选择其他名称。");
-        store!.Save(new SavedQuery(db.Profile.Id, doc.Schema, name, query.Sql));
+        store!.Save(new SavedQuery(source.Profile.Id, doc.Schema, name, query.Sql));
         tab.Tag = doc with { Title = name, SavedName = name };
         query.Dirty = false;
+        if (owner != this) owner.Title = $"{name}  ·  {source.Profile.Name} / {doc.Schema}";
         if (tab.Header is StackPanel header && header.Children[0] is TextBlock title)
         {
             title.Text = name;
@@ -637,11 +656,12 @@ internal sealed partial class MainWindow : Window
     private async Task OpenTableAsync(DbObject table)
     {
         if (db == null) return;
-        var tab = tabs.Items.OfType<TabItem>().FirstOrDefault(t => t.Tag is Document d &&
+        var tab = SessionTabs().FirstOrDefault(t => t.Tag is Document d &&
             d.Schema == table.Schema && d.Table?.Name == table.Name);
-        if (tab != null) { tabs.SelectedItem = tab; return; }
-        var page = new TablePage(db, table);
-        page.DesignRequested += () => Run(() => DesignAsync(table));
+        if (tab != null) { FocusTab(tab); return; }
+        var source = db;
+        var page = new TablePage(source, table);
+        page.DesignRequested += () => { if (ActivateSession(source)) Run(() => DesignAsync(table)); };
         AddTab(new Document(table.Schema, table.Name, Table: table), page);
         await page.ReloadAsync();
     }
@@ -664,13 +684,14 @@ internal sealed partial class MainWindow : Window
     {
         RequireDatabase();
         var schema = Schema;
-        var tab = tabs.Items.OfType<TabItem>().FirstOrDefault(t =>
+        var source = db!;
+        var tab = SessionTabs().FirstOrDefault(t =>
             t.Content is DataGrid && t.Tag is Document d && d.Schema == schema);
         if (tab == null)
         {
             var grid = ResultsGrid.Create();
             DbObject? SelectedTable() => grid.SelectedItem is DataRow row
-                ? catalog.FirstOrDefault(o => o.Schema == schema && o.Name == $"{row[0]}") ??
+                ? (source == db ? catalog.FirstOrDefault(o => o.Schema == schema && o.Name == $"{row[0]}") : null) ??
                     new DbObject(schema, $"{row[0]}", false, "")
                 : null;
             grid.SelectionChanged += (_, _) =>
@@ -679,14 +700,13 @@ internal sealed partial class MainWindow : Window
             };
             grid.DoubleTapped += (_, _) =>
             {
-                if (SelectedTable() is { } table) Run(() => OpenTableAsync(table));
+                if (SelectedTable() is { } table && ActivateSession(source)) Run(() => OpenTableAsync(table));
             };
             tab = AddTab(new Document(schema, "表 · " + schema), grid);
         }
-        else tabs.SelectedItem = tab;
-        var source = db!;
+        else FocusTab(tab);
         var data = await source.ObjectListAsync(schema, lifetime.Token);
-        if (source == db && tabs.Items.Contains(tab)) ResultsGrid.Bind((DataGrid)tab.Content!, data);
+        if (SessionOf(tab) == source) ResultsGrid.Bind((DataGrid)tab.Content!, data);
     }
 
     private async Task RefreshAsync()
@@ -699,9 +719,9 @@ internal sealed partial class MainWindow : Window
         if (inspector.IsVisible) inspector.Reload();
     }
 
-    private bool NeedsConfirmation() => tabs.Items.OfType<TabItem>().Any(NeedsConfirmation);
+    private bool NeedsConfirmation() => SessionTabs().Any(NeedsConfirmation);
     private static bool NeedsConfirmation(TabItem tab) => tab.Content is QueryPage { Dirty: true } or QueryPage { IsRunning: true }
-        or TablePage { IsWriting: true };
+        or TablePage { IsRunning: true };
     private Task<bool> ConfirmCloseAsync() => Dialogs.ConfirmAsync(this, "关闭查询",
         "仍有未保存的 SQL 或正在执行的操作。继续将放弃未保存的修改，并请求停止操作。已执行的修改可能仍然有效。");
 
@@ -711,11 +731,5 @@ internal sealed partial class MainWindow : Window
         if (tab.Content is TablePage t) t.Stop();
     }
 
-    private async Task CloseTabAsync(TabItem? tab)
-    {
-        if (tab == null || NeedsConfirmation(tab) && !await ConfirmCloseAsync()) return;
-        Stop(tab);
-        tabs.Items.Remove(tab);
-        welcome.IsVisible = tabs.Items.Count == 0;
-    }
+    private Task CloseTabAsync(TabItem? tab) => tab == null ? Task.CompletedTask : CloseTabsAsync([tab]);
 }

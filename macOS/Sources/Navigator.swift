@@ -18,6 +18,7 @@ final class Node: NSObject {
         let weight: NSFont.Weight = kind == .server || kind == .schema ? .semibold : .regular
         return ceil((title as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:13,weight:weight)]).width)
     }()
+    var afterFavoriteLoad: (() -> Void)?
     var loading = false
     var ready = false
     init(_ p:Profile,_ kind:Category = .server,_ title:String? = nil,_ schema:String? = nil) {
@@ -205,7 +206,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         guard let r = root(p.id), !r.loading, !r.ready else { return }
         var secret = password ?? ""
         if password == nil && p.kind != .sqlite {
-            guard let value = (p.savePassword ? Store.password(p.id):nil) ?? prompt("连接到 \(p.name)",p.detail + "\n请输入密码，可留空。",secret:true) else { return }
+            guard let value = (p.savePassword ? Store.password(p.id):nil) ?? prompt("连接到 \(p.name)",p.detail + "\n请输入密码，可留空。",secret:true) else { r.afterFavoriteLoad = nil; return }
             secret = value
         }
         let s = Session(p); sessions[p.id] = s
@@ -216,7 +217,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             r.loading = false
             switch response {
             case .failure(let error):
-                self.sessions[p.id] = nil; s.close()
+                r.afterFavoriteLoad = nil; self.sessions[p.id] = nil; s.close()
                 self.tree.reloadItem(r); self.status.stringValue = "连接失败"
                 warn(error.localizedDescription,"无法连接到 " + p.name)
             case .success(let names): self.connected(r,names)
@@ -232,8 +233,10 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         let previous = selected?.profile.id == p.id ? selected?.schema:nil
         let first = r.children.first(where:{$0.schema == previous}) ?? r.children.first
         selected = first ?? r
-        if let first { focusNode(first) }
-        if current == nil && !demoOnOpen && first == nil { newQuery() }
+        if r.afterFavoriteLoad == nil {
+            if let first { focusNode(first) }
+            if current == nil && !demoOnOpen && first == nil { newQuery() }
+        }
         for page in pages where page.session.profile.id == p.id && page.editor != nil {
             var options = names
             if !options.contains(page.schema) && !page.schema.isEmpty { options.append(page.schema) }
@@ -242,6 +245,9 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             if !page.schema.isEmpty { page.picker.selectItem(withTitle:page.schema) }
             else if let name = options.first { page.schema = name }
         }
+        let resume = r.afterFavoriteLoad
+        r.afterFavoriteLoad = nil
+        resume?()
     }
     func refreshRoot(_ r:Node) {
         guard let s = sessions[r.profile.id], r.ready else { connect(r); return }
@@ -252,11 +258,11 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
     }
     @discardableResult func disconnect(_ r:Node) -> Bool {
         let closing = pages.filter{$0.session.profile.id == r.profile.id}
-        guard canClose(closing) else { return false }
+        guard closePages(closing) else { return false }
+        r.afterFavoriteLoad = nil
+        for child in r.children { child.afterFavoriteLoad = nil }
         let disconnected = sessions.removeValue(forKey:r.profile.id)
         disconnected?.close()
-        pages.removeAll{$0.session.profile.id == r.profile.id}
-        if current?.session.profile.id == r.profile.id { activate(pages.last) } else { renderTabs() }
         if let disconnected { forgetInspector(disconnected) }
         tree.collapseItem(r); r.ready = false; r.loading = false; r.children = []
         tree.reloadItem(r,reloadChildren:true); selected = r
@@ -281,13 +287,16 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
                         self.openSaved(q); self.current?.run(true)
                     }
                     self.startup?()
-                } else if (self.pages.isEmpty || (self.current?.session !== s && self.selected === n)) && after == nil {
+                } else if (self.pages.isEmpty || (self.current?.session !== s && self.selected === n)) && after == nil && n.afterFavoriteLoad == nil {
                     self.selected = n
                     self.browse(.tables)
                 }
                 for p in self.pages where p.category != nil && p.schema == n.title && p.session === s { self.browseAgain(p) }
+                let resume = n.afterFavoriteLoad
+                n.afterFavoriteLoad = nil
                 after?()
-            } catch { self.tree.reloadItem(n); warn(error.localizedDescription,"读取对象失败") }
+                resume?()
+            } catch { n.afterFavoriteLoad = nil; self.tree.reloadItem(n); warn(error.localizedDescription,"读取对象失败") }
         }
     }
     func rebuild(_ n:Node) {

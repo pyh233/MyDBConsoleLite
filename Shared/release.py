@@ -17,7 +17,8 @@ out = root / ".build/release"
 version = plistlib.loads((root / "macOS/Info.plist").read_bytes())["CFBundleShortVersionString"]
 tag = "v" + version
 base = "MyDBConsoleLite-" + version
-checksums = out / "SHA256SUMS.txt"
+dist = root / ".build/verified"
+checksums = dist / "SHA256SUMS.txt"
 
 
 def require(test, reason):
@@ -79,8 +80,17 @@ def verify():
             with path.open("rb") as stream:
                 stream.seek(-512, 2)
                 require(stream.read(4) == b"koly", name)
-    shutil.copyfile(root / "README.md", out / "README.md")
-    assets = {name: digest(out / name) for name in sorted(packages() | {"README.md"})}
+    # GitHub /releases/latest/download/<asset> needs a stable filename.
+    # Keep the original versioned artifacts untouched for local distribution.
+    dist.mkdir(exist_ok=True)
+    assets = {}
+    for name in sorted(packages() | {"README.md"}):
+        src = root / name if name == "README.md" else out / name
+        dest = dist / name.replace(base + "-", "MyDBConsoleLite-")
+        if sys.argv[1:] != ["--publish"]:
+            shutil.copyfile(src, dest)
+        assets[dest.name] = digest(src)
+        require(digest(dest) == assets[dest.name], f"Staged artifact differs: {dest.name}")
     manifest = "".join(f"{value}  {name}\n" for name, value in assets.items())
     return assets, manifest
 
@@ -96,9 +106,12 @@ def publish(assets):
     assets[checksums.name] = digest(checksums)
     notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
              f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
+    if version == "0.4.1":
+        notes = ("右键标签页即可批量关闭、移到新窗口、收藏或在左侧导航树中定位。"
+                 "移回主窗口时会保留查询内容和结果。\n\n" + notes)
     # Never replace an already published release. Keep failed uploads as drafts.
     gh("release", "create", tag, "--verify-tag", "--draft", "--title", f"MyDBConsole Lite {version}",
-       "--notes", notes, "--generate-notes", *(str(out / name) for name in assets))
+       "--notes", notes, "--generate-notes", *(str(dist / name) for name in assets))
     release = json.loads(gh("release", "view", tag, "--json", "isDraft,databaseId"))
     require(release["isDraft"], "Expected an unpublished draft")
     remote = json.loads(gh("api", f"{repo}/releases/{release['databaseId']}/assets"))

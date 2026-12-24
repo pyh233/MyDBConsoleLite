@@ -4,6 +4,8 @@ using System.Text.Json;
 
 namespace MyDBConsoleLite;
 
+// A favorite is a locator only. It never includes a profile, password, query text or result data.
+internal sealed record Favorite(Guid Connection, string Schema, string Group, string? Item = null, string? FilePath = null);
 internal sealed record SavedQuery(Guid Connection, string Schema, string Name, string Sql);
 internal sealed record Entry(Profile Profile, byte[]? Secret)
 {
@@ -33,12 +35,13 @@ internal sealed class LocalStore
     private static readonly string Folder = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyDBConsoleLite");
     private static readonly string FilePath = Path.Combine(Folder, "workspace.json");
-    private sealed record Workspace(List<Entry> Entries, List<SavedQuery> Queries);
+    private sealed record Workspace(List<Entry> Entries, List<SavedQuery> Queries, List<Favorite>? Favorites = null);
     private Workspace state = new([], []);
     private byte[]? snapshot;
 
     public IReadOnlyList<Entry> Entries => state.Entries;
     public IReadOnlyList<SavedQuery> Queries => state.Queries;
+    public IReadOnlyList<Favorite> Favorites => state.Favorites ?? [];
 
     public LocalStore()
     {
@@ -48,7 +51,9 @@ internal sealed class LocalStore
         if (state.Entries == null || state.Queries == null ||
             state.Entries.Any(x => x?.Profile == null || x.Profile.Id == Guid.Empty) ||
             state.Entries.Select(x => x.Profile.Id).Distinct().Count() != state.Entries.Count ||
-            state.Queries.Any(x => x == null))
+            state.Queries.Any(x => x == null) ||
+            Favorites.Any(f => f == null || string.IsNullOrEmpty(f.Schema) || f.Group is not ("表" or "视图" or "查询") ||
+                f.FilePath != null && (f.Group != "查询" || f.Item != null || !Path.IsPathFullyQualified(f.FilePath))))
             throw new InvalidDataException($"配置文件损坏，请检查 {FilePath}");
     }
 
@@ -58,7 +63,8 @@ internal sealed class LocalStore
     });
 
     public void Remove(Guid id) => Commit(new(
-        Entries.Where(e => e.Profile.Id != id).ToList(), Queries.Where(x => x.Connection != id).ToList()));
+        Entries.Where(e => e.Profile.Id != id).ToList(), Queries.Where(x => x.Connection != id).ToList(),
+        Favorites.Where(f => f.Connection != id).ToList()));
 
     public void Save(SavedQuery query) => Commit(state with
     {
@@ -67,7 +73,17 @@ internal sealed class LocalStore
     });
 
     public void Remove(SavedQuery query) =>
-        Commit(state with { Queries = Queries.Where(q => q != query).ToList() });
+        Commit(state with
+        {
+            Queries = Queries.Where(q => q != query).ToList(),
+            Favorites = Favorites.Where(f => f != new Favorite(query.Connection, query.Schema, "查询", query.Name)).ToList()
+        });
+
+    public void SetFavorite(Favorite favorite, bool enabled)
+    {
+        if (Favorites.Contains(favorite) == enabled) return;
+        Commit(state with { Favorites = enabled ? [.. Favorites, favorite] : Favorites.Where(f => f != favorite).ToList() });
+    }
 
     private void Commit(Workspace next)
     {

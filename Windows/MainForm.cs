@@ -88,6 +88,7 @@ internal sealed partial class MainForm : Form
             ActionButton("打开", "打开 SQL 文件  Ctrl+O", OpenFile),
             ActionButton("保存", "保存查询  Ctrl+S", () => SaveActive(false)),
             ActionButton("另存为", "另存为 SQL 文件  Ctrl+Shift+S", () => SaveActive(true)),
+            FavoriteMenu(),
             new ToolStripSeparator(),
             ActionButton("新建表", "设计数据表并生成 SQL", () => _ = Guard(() => DesignAsync(null)), PageStyle.Green),
             ActionButton("设计表", "修改选中表的字段并预览 SQL", () => _ = Guard(DesignSelectedAsync)),
@@ -106,12 +107,7 @@ internal sealed partial class MainForm : Form
         ConfigureTree();
         tabs.Click += (_, _) => ActivatedPage();
         tabs.SelectedIndexChanged += (_, _) => ActivatedPage();
-        tabs.MouseDown += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Middle) return;
-            for (int i = 0; i < tabs.TabCount; i++)
-                if (tabs.GetTabRect(i).Contains(e.Location)) { ClosePage((Page)tabs.TabPages[i]); break; }
-        };
+        ConfigureTabs(tabs);
         ResumeLayout(true);
         Shown += async (_, _) =>
         {
@@ -170,8 +166,9 @@ internal sealed partial class MainForm : Form
     {
         base.OnFormClosing(e);
         if (e.Cancel) return;
-        if (!CanClose(tabs.TabPages.Cast<Page>().ToArray())) { e.Cancel = true; return; }
+        if (!CanClose(AllPages.ToArray())) { e.Cancel = true; return; }
         closing.Cancel();
+        foreach (var page in detached.Keys.ToArray()) RemovePage(page);
         foreach (var session in sessions.Values) _ = session.DisposeAsync();
     }
 }

@@ -159,7 +159,7 @@ jobs:
         run: python3 Shared/release.py
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: .build/release/*
+          subject-path: .build/verified/*
           create-storage-record: false
       - name: Publish only after GitHub confirms every asset digest
         env:
