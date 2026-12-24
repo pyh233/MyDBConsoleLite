@@ -1,0 +1,15 @@
+.build/
+*.app/
+.DS_Store
+
+# Local previews and database state
+/Preview.png
+/Previews/
+profiles.json
+queries.json
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+.env
+.env.*
