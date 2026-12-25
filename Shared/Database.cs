@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Data.Odbc;
 using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
@@ -47,6 +48,7 @@ internal sealed partial class DbSession : IAsyncDisposable
 
             DbConnection db = p.Kind switch
             {
+                DbKind.SqlServer => SqlServer.Connect(p, password),
                 DbKind.SQLite => new SqliteConnection(new SqliteConnectionStringBuilder
                 {
                     DataSource = p.Database,
@@ -77,7 +79,7 @@ internal sealed partial class DbSession : IAsyncDisposable
                 await db.OpenAsync(ct);
                 var session = new DbSession(p, db);
                 if (create) await session.ExecuteAsync("PRAGMA user_version = 0", ct);
-                if (p.ReadOnly)
+                if (p.ReadOnly && p.Kind != DbKind.SqlServer)
                     await session.ExecuteAsync(p.Kind switch
                     {
                         DbKind.SQLite => "PRAGMA query_only = ON",
@@ -94,9 +96,12 @@ internal sealed partial class DbSession : IAsyncDisposable
                 ct.ThrowIfCancellationRequested();
                 return session;
             }
-            catch
+            catch (Exception e)
             {
                 await db.DisposeAsync();
+                ct.ThrowIfCancellationRequested();
+                if (p.Kind == DbKind.SqlServer && SqlServer.MissingDriver(e))
+                    throw new InvalidOperationException(SqlServer.MissingDriverMessage, e);
                 throw;
             }
         }, ct);
@@ -173,6 +178,20 @@ internal sealed partial class DbSession : IAsyncDisposable
                     : default;
                 try
                 {
+                    if (connection is OdbcConnection odbc)
+                    {
+                        if (odbc.State != ConnectionState.Open)
+                            throw new InvalidOperationException("SQL Server 连接已断开，请重新连接。");
+                        // An explicit USE in a previous batch must not redirect future tabs or metadata.
+                        string catalog = SqlServer.Database(Profile);
+                        if (!string.Equals(odbc.Database, catalog, StringComparison.Ordinal))
+                        {
+                            odbc.ChangeDatabase(catalog);
+                            if (!string.Equals(odbc.Database, catalog, StringComparison.Ordinal))
+                                throw new InvalidOperationException("无法恢复目标数据库，请使用服务器所示的准确库名重新连接。");
+                        }
+                    }
+                    token.ThrowIfCancellationRequested();
                     return await action(token);
                 }
                 catch (DbException) when (token.IsCancellationRequested)
@@ -205,12 +224,7 @@ internal sealed partial class DbSession : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    private string Quote(string name)
-    {
-        if (name.Length == 0 || name.Contains('\0')) throw new ArgumentException("无效的数据库对象名称。");
-        string quote = Profile.Kind == DbKind.MySql ? "`" : "\"";
-        return quote + name.Replace(quote, quote + quote) + quote;
-    }
+    private string Quote(string name) => Transfer.Identifier(Profile.Kind, name);
 
     public string Qualified(DbObject obj) => Quote(obj.Schema) + "." + Quote(obj.Name);
 
@@ -223,6 +237,8 @@ internal sealed partial class DbSession : IAsyncDisposable
         {
             if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))
                 throw new ArgumentException("SQL 不能为空或包含空字符。");
+            if (Profile.Kind == DbKind.SqlServer && Profile.ReadOnly && !SqlServer.IsQuery(sql))
+                throw new InvalidOperationException("SQL Server 只读模式仅允许单条可识别的 SELECT 查询。");
             // 上一次 SQL 可能自行切换了库。PostgreSQL 事务失败后必须允许先回滚。
             if (schema.Length > 0 && Profile.Kind == DbKind.MySql)
                 await ExecuteAsync("USE " + Quote(schema), token);
@@ -254,9 +270,22 @@ internal sealed partial class DbSession : IAsyncDisposable
     public Task<DbResult> PageAsync(DbObject obj, int offset, int limit, CancellationToken ct, string filter = "")
         => RunAsync(async token =>
         {
-            string sql = $"SELECT * FROM {Qualified(obj)}{SqlTools.Where(filter)} LIMIT @take OFFSET @skip";
-            var results = await ReadAsync(sql, limit, true, token,
-                ("@take", Math.Clamp(limit, 1, MaxRows) + 1), ("@skip", Math.Max(0, offset)));
+            string query = $"SELECT * FROM {Qualified(obj)}{SqlTools.Where(filter, Profile.Kind)}";
+            int take = Math.Clamp(limit, 1, MaxRows) + 1, skip = Math.Max(0, offset);
+            List<DbResult> results;
+            if (Profile.Kind == DbKind.SqlServer)
+            {
+                if (!SqlServer.IsQuery(query)) throw new ArgumentException("请简化 SQL Server 筛选条件。");
+                var key = (await ReadAsync(SqlServer.PageKey, 64, false, token,
+                    ("@schema", obj.Schema), ("@name", obj.Name)))[0];
+                string order = key.Data.Rows.Count == 0 || key.Truncated ? "(SELECT NULL)" :
+                    string.Join(", ", key.Data.AsEnumerable().Select(r => Quote((string)r[0])));
+                results = await ReadAsync($"{query} ORDER BY {order} OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+                    limit, true, token, ("@skip", skip), ("@take", take));
+            }
+            else
+                results = await ReadAsync(query + " LIMIT @take OFFSET @skip", limit, true, token,
+                    ("@take", take), ("@skip", skip));
             results[0].Data.ExtendedProperties["Source"] = obj;
             return results[0];
         }, ct);
@@ -328,6 +357,13 @@ internal sealed partial class DbSession : IAsyncDisposable
         bool exhausted = false;
         limit = Math.Clamp(limit, 1, MaxRows);
         var results = new List<DbResult>();
+        // ODBC runs synchronously on the session worker. Keep Cancel active during fetch as well.
+        using var cancellation = cmd is OdbcCommand odbc ? ct.Register(() =>
+        {
+            try { odbc.Cancel(); }
+            catch (Exception e) when (e is OdbcException or InvalidOperationException) { }
+        }) : default;
+        ct.ThrowIfCancellationRequested();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         do
         {

@@ -115,7 +115,7 @@ extension Console: NSMenuDelegate {
         }
         let remove = NSMenu(title: "移除收藏")
         for item in TabFavorite.items {
-            let connection = root(item.profile)?.profile.name
+            let connection = root(item.profile)?.profile.displayName
             let query = item.kind == .query ? saved.first { $0.id == item.target && $0.profile == item.profile } : nil
             let name: String
             switch item.kind {

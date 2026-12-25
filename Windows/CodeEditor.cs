@@ -12,7 +12,7 @@ internal sealed class CodeEditor : RichTextBox
         CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DATABASE DATABASES DATE DATETIME DECIMAL
         DECLARE DEFAULT DELETE DESC DESCRIBE DETACH DISTINCT DO DOUBLE DROP EACH ELSE END ENGINE ENUM ESCAPE
         EXCEPT EXECUTE EXISTS EXPLAIN FALSE FETCH FILTER FIRST FLOAT FLOAT4 FLOAT8 FOLLOWING FOR FOREIGN
-        FROM FULL FUNCTION GENERATED GRANT GROUP HAVING IDENTITY IF IGNORE IN INDEX INDEXES INNER INSERT INT
+        TOP FETCH OFFSET ROWS DATETIME2 UNIQUEIDENTIFIER BIT NVARCHAR UNLOGGED STRICT FROM FULL FUNCTION GENERATED GRANT GROUP HAVING IDENTITY IF IGNORE IN INDEX INDEXES INNER INSERT INT
         INT2 INT4 INT8 INTEGER INTERSECT INTERVAL INTO IS JOIN JSON JSONB KEY KEYS LAST LEFT LIKE ILIKE LIMIT
         LONGBLOB LONGTEXT MATCH MATERIALIZED MEDIUMINT MEDIUMTEXT MONEY NATURAL NO NOT NULL NULLS NUMBER
         NUMERIC NVARCHAR OF OFFSET ON ONLY OR ORDER OUTER OVER PARTITION PRAGMA PRECISION PRIMARY PROCEDURE
@@ -181,6 +181,7 @@ internal sealed class CodeEditor : RichTextBox
     // A confirmation aid. Permissions and read-only settings are enforced by the database.
     internal static (bool HasStatement, bool NeedsConfirmation) Inspect(string sql, DbKind dialect)
     {
+        if (dialect == DbKind.SqlServer) return (!string.IsNullOrWhiteSpace(sql), !SqlServer.IsQuery(sql));
         bool first = true, any = false, show = false;
         foreach (var token in Scan(sql, dialect))
         {
@@ -235,11 +236,11 @@ internal sealed class CodeEditor : RichTextBox
                 while (i < n && depth > 0)
                 {
                     if (text[i] == '*' && At(i + 1) == '/') { depth--; i += 2; }
-                    else if (pg && text[i] == '/' && At(i + 1) == '*') { depth++; i += 2; }
+                    else if ((pg || dialect == DbKind.SqlServer) && text[i] == '/' && At(i + 1) == '*') { depth++; i += 2; }
                     else i++;
                 }
             }
-            else if (c is '\'' or '"' || (c == '`' && !pg) || (c == '[' && dialect == DbKind.SQLite))
+            else if (c is '\'' or '"' || (c == '`' && !pg) || (c == '[' && dialect is DbKind.SQLite or DbKind.SqlServer))
             {
                 char close = c == '[' ? ']' : c;
                 bool escape = mysql || (pg && c == '\'' && start > 0 && text[start - 1] is 'e' or 'E');
@@ -248,7 +249,7 @@ internal sealed class CodeEditor : RichTextBox
                     char current = text[i++];
                     if (current == close)
                     {
-                        if (close == ']' || At(i) != close) break;
+                        if (close == ']' && dialect == DbKind.SQLite || At(i) != close) break;
                         i++;
                     }
                     else if (escape && current == '\\' && i < n) i++;

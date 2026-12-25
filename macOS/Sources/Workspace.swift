@@ -64,6 +64,44 @@ extension Console {
         for p in pages where p.category == .queries { browseAgain(p) }
         page.setNote("已保存查询「\(q.name)」")
     }
+    // Snippets share the local queries collection. Editing/deleting an entry
+    // uses the same paths as a saved query, with no second in-memory index.
+    func saveSelection() {
+        guard let page = current, let editor = page.editor else { warn("请先打开查询编辑器。"); return }
+        let text = editor.selectedText
+        guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, text.utf8.count <= 65536 else {
+            warn("请选中不超过 64 KB 的 SQL 片段。"); return
+        }
+        let profile = page.session.profile
+        guard let name = prompt("保存 SQL 片段","以明文保存在本机「\(profile.location(page.schema))」的查询列表中。")?
+                .trimmingCharacters(in:.whitespacesAndNewlines), !name.isEmpty else { return }
+        let item = SavedSQL(profile:profile.id,schema:page.schema,name:name,sql:text)
+        let updated = saved + [item]
+        guard Store.save(updated,"queries.json") else { return }
+        saved = updated
+        if let node = schemaNode(profile.id,page.schema) { rebuild(node) }
+        for p in pages where p.category == .queries { browseAgain(p) }
+        page.setNote("已保存片段「\(name)」")
+    }
+
+    func insertSnippet() {
+        guard let page = current, page.editor != nil else { warn("请先打开一个 SQL 查询。"); return }
+        let menu = NSMenu()
+        let p = page.session.profile
+        for item in saved where item.profile == p.id && item.schema == page.schema && item.sql.utf8.count <= 65536 {
+            menu.option(item.name, "doc.text") { [weak page] in page?.editor?.insert(item.sql) }
+        }
+        if menu.items.isEmpty { menu.addItem(withTitle:"可将选区存为此库的常用片段",action:nil,keyEquivalent:"") }
+        menu.split()
+        if let relation = selected?.relation, selected?.profile.id == p.id, relation.schema == page.schema {
+            let target = relation.ref(p.kind)
+            let sample = p.kind == .sqlServer ? "SELECT TOP (100) * FROM " + target + ";" : "SELECT * FROM " + target + " LIMIT 100;"
+            menu.option("查看 " + relation.name + " 前 100 行") { [weak page] in page?.editor?.insert(sample) }
+        }
+        menu.option("查询当前时间") { [weak page] in page?.editor?.insert("SELECT CURRENT_TIMESTAMP;") }
+        menu.popUp(positioning:nil,at:NSEvent.mouseLocation,in:nil)
+    }
+
     func design() {
         guard let (s,n) = context() else { return }
         if s.profile.readOnly { warn("当前连接是只读模式。"); return }
@@ -142,7 +180,7 @@ extension Console {
 }
 
 extension Relation {
-    static let mysqlHeadings = ["名称","行","数据长度","引擎","创建日期","修改日期","排序规则","注释"]
+    static let mysqlHeadings = ["名称","行","数据长度","引擎","创建日期","修改日期","字符集","排序规则","注释"]
 
     var listedCount:String {
         estimatedRows?.formatted(.number.locale(Locale(identifier:"en_US"))) ?? ""
@@ -159,6 +197,7 @@ extension Relation {
         case "引擎","访问方法": return engine ?? ""
         case "创建日期": return createdAt ?? ""
         case "修改日期": return updatedAt ?? ""
+        case "字符集": return charset ?? ""
         case "排序规则": return collation ?? ""
         case "注释": return comment
         default: return ""
@@ -188,6 +227,7 @@ extension Console {
         }
         let headings: [String]
         if detailed { headings = Relation.mysqlHeadings }
+        else if tables && profile.kind == .sqlServer { headings = ["名称","创建日期","修改日期","注释"] }
         else if tables && profile.kind == .postgres { headings = ["名称","行","访问方法","注释"] }
         else { headings = ["名称","注释"] }
         page.listedRelations = list

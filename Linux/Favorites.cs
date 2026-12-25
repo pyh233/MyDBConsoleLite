@@ -42,7 +42,7 @@ internal sealed partial class MainWindow
         foreach (var favorite in store.Favorites)
         {
             var connection = favorite.Connection == Guid.Empty ? "本地示例"
-                : saved.FirstOrDefault(p => p.Id == favorite.Connection)?.Name ?? "已移除的连接";
+                : saved.FirstOrDefault(p => p.Id == favorite.Connection) is { } p ? ProfileLabels.Name(p) : "已移除的连接";
             string type = favorite.Kind switch
             {
                 FavoriteKind.Table => "表", FavoriteKind.View => "视图", FavoriteKind.Query => "查询", _ => "表列表"

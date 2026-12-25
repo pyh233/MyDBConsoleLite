@@ -237,6 +237,9 @@ private final class GridTable: NSTableView {
 
 final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onMenu: ((NSMenu, Int) -> Void)?
+    var onFilter: ((NSMenu, Int, Int) -> Void)?
+    private var findTask: Task<Void,Never>?
+    private var searchText = ""
     var onSort: ((String) -> Void)?
     var onEdit: ((Int, Int) -> Void)?
     var onSelectionChange: (() -> Void)?
@@ -312,6 +315,7 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
     // A detached NSTableView retains its visible cells and backing storage.
     // Keep the model, actual columns and selection in a zero-sized viewport.
     func parkViewport() {
+        findTask?.cancel()
         guard window == nil, scroll.superview != nil, !data.rows.isEmpty else { return }
         parkedOrigin = scroll.contentView.bounds.origin
         let previous = table
@@ -366,6 +370,8 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     // Keep the live header and user-adjusted widths while a new page is loading.
     func clearRows() {
+        findTask?.cancel()
+        searchText = ""
         parkedOrigin = nil
         table.deselectAll(nil)
         selectedColumn = nil
@@ -380,6 +386,8 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
     func display(_ result: QueryResult, types: [String] = [], comments: [String] = [],
                  primaryKeys: Set<String> = [], sortColumn: String? = nil, ascending: Bool = true,
                  rowToolTips: [String] = []) {
+        findTask?.cancel()
+        searchText = ""
         let sameColumns = result.columns == data.columns && !result.columns.isEmpty
         let previousX = sameColumns ? (parkedOrigin?.x ?? scroll.contentView.bounds.minX) : 0
         parkedOrigin = nil
@@ -460,6 +468,53 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scroll.reflectScrolledClipView(scroll.contentView)
         empty.stringValue = result.message.isEmpty ? (result.columns.isEmpty ? "暂无结果" : "没有符合条件的记录") : result.message
         empty.isHidden = !result.rows.isEmpty
+    }
+
+    // Visit only the displayed page. Never build a second searchable copy of its strings.
+    func find(next: Bool = false) {
+        guard !isHidden, !data.rows.isEmpty, !data.columns.isEmpty else { NSSound.beep(); return }
+        let term: String
+        if next && !searchText.isEmpty { term = searchText }
+        else {
+            guard let value = prompt("查找当前结果", "仅搜索已加载的 \(data.rows.count) 行。按 ⌘G 查找下一个。", searchText),
+                  !value.isEmpty else { return }
+            term = value
+        }
+        findMatch(term)
+    }
+
+    func findMatch(_ term: String) {
+        findTask?.cancel()
+        let rows = data.rows, width = data.columns.count
+        guard !term.isEmpty, !rows.isEmpty, width > 0 else { return }
+        let start = term == searchText && selectedRows.count == 1
+            ? (selectedRows.first ?? 0) * width + (selectedColumn ?? -1) + 1 : 0
+        searchText = term
+        findTask = Task { @MainActor [weak self] in
+            // Yield between chunks so a refresh/close can interrupt a long search.
+            let count = rows.count * width
+            var bytes = 0
+            for step in 0..<count {
+                if step.isMultiple(of: 512) || bytes > 128 * 1024 {
+                    await Task.yield()
+                    guard !Task.isCancelled, self?.window != nil else { return }
+                    bytes = 0
+                }
+                let index = (start + step) % count
+                let row = index / width, column = index % width
+                guard rows[row].indices.contains(column) else { continue }
+                let value = rows[row][column] ?? "NULL"
+                bytes += value.utf8.count
+                if value.range(of: term, options: .caseInsensitive) != nil {
+                    self?.focusColumn(column)
+                    self?.selectRow(row)
+                    self?.table.scrollColumnToVisible(column+1)
+                    self?.drawFocus()
+                    return
+                }
+            }
+            if !Task.isCancelled, self?.window?.isKeyWindow == true { warn("当前已加载的数据中没有匹配项。", "查找当前结果") }
+        }
     }
 
     func selectRow(_ index: Int) {
@@ -613,6 +668,7 @@ final class DataGrid: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if selectedColumn != nil {
             if selectedRows.count == 1 {
                 if onEdit != nil && onMenu == nil { add(sqlColumn != nil ? "打开查询" : "编辑单元格…", #selector(openCell)) }
+                if let row = selectedRows.first, let column = selectedColumn { onFilter?(menu,row,column) }
                 add("查看完整内容…", #selector(previewCell))
                 add("复制单元格", #selector(copyCell))
             }

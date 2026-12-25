@@ -27,6 +27,7 @@ internal sealed partial class TablePage : UserControl
     ];
     private readonly ToolStripButton reload = PageStyle.Button("刷新", "重新读取当前内容", PageStyle.Blue);
     private readonly ToolStripButton stop = PageStyle.Button("停止", "取消读取", PageStyle.Red);
+    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新读取  Ctrl+F", PageStyle.Blue);
     private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前页为 CSV、JSON 或 SQL", PageStyle.Blue);
     private readonly ToolStripButton copy = PageStyle.Button("复制 DDL", "复制创建语句", PageStyle.Blue);
     private readonly ToolStripButton first = PageStyle.Button("首页", "回到第一页", PageStyle.Blue);
@@ -70,9 +71,11 @@ internal sealed partial class TablePage : UserControl
         this.session = session;
         this.obj = obj;
         ddl.Dialect = session.Profile.Kind;
+        if (session.Profile.Kind == DbKind.SqlServer) export.ToolTipText = "导出当前页为 CSV 或 JSON";
         Dock = DockStyle.Fill;
         BackColor = Color.White;
-        var bar = PageStyle.Bar(tabs[0], tabs[1], tabs[2], tabs[3], new ToolStripSeparator(), reload, stop, export, copy);
+        find.Click += (_, _) => GridTools.FindOnPage(grid);
+        var bar = PageStyle.Bar(tabs[0], tabs[1], tabs[2], tabs[3], new ToolStripSeparator(), reload, stop, find, export, copy);
         var footer = PageStyle.Bar(first, previous, pageLabel, next, perPage, sizePicker, status);
         footer.Dock = DockStyle.Bottom;
         footer.BackColor = PageStyle.Light;
@@ -131,6 +134,16 @@ internal sealed partial class TablePage : UserControl
         UpdateButtons();
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keys)
+    {
+        if (keys == (Keys.Control | Keys.F) && CurrentGrid != null)
+        {
+            GridTools.FindOnPage(grid);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keys);
+    }
+
     private void UpdateButtons()
     {
         bool ready = loading is null;
@@ -144,8 +157,8 @@ internal sealed partial class TablePage : UserControl
         UpdateRecordButtons();
         reload.Enabled = ready;
         stop.Enabled = !ready;
-        export.Visible = tab != Tab.Ddl;
-        export.Enabled = CurrentGrid != null;
+        find.Visible = export.Visible = tab != Tab.Ddl;
+        find.Enabled = export.Enabled = CurrentGrid != null;
         copy.Visible = tab == Tab.Ddl;
         copy.Enabled = ready && ddl.TextLength > 0;
         first.Visible = previous.Visible = next.Visible = pageLabel.Visible =

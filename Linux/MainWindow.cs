@@ -30,6 +30,7 @@ internal sealed partial class MainWindow : Window
     private readonly Button remove = PageUi.Button("移除", "移除本地连接配置");
     private readonly Button updates = PageUi.Button("检查更新", "检查 GitHub 上的最新正式版");
     private readonly Button createSchema = PageUi.Button("＋", "新建数据库或模式，生成 SQL", PageUi.Green);
+    private readonly Button createTable = PageUi.Button("新建表", "设计字段及表选项，生成 SQL", PageUi.Green);
     private readonly Inspector inspector;
     private DbObject? inspected;
     private readonly TextBlock welcome = new()
@@ -78,7 +79,7 @@ internal sealed partial class MainWindow : Window
             Action("打开", "打开 SQL 文件  Ctrl+O", OpenFileAsync),
             Action("保存", "保存到本地查询  Ctrl+S", () => SaveAsync(false)),
             Action("另存为", "保存 SQL 文件  Ctrl+Shift+S", () => SaveAsync(true)),
-            Action("新建表", "设计字段及表选项，生成 SQL", () => DesignAsync(null), PageUi.Green),
+            createTable,
             Action("表列表", "查看表统计和注释", ShowTablesAsync, PageUi.Blue),
             Action("刷新", "刷新对象和当前表  F5", RefreshAsync),
             Action("关闭页", "Ctrl+W", () => CloseTabAsync(Active)), inspect, updates);
@@ -98,6 +99,7 @@ internal sealed partial class MainWindow : Window
         side.Children.Add(profiles);
         side.Children.Add(actions);
         createSchema.Click += (_, _) => Run(CreateSchemaAsync);
+        createTable.Click += (_, _) => Run(() => DesignAsync(null));
         side.Children.Add(PageUi.Columns("*,Auto", schemas, createSchema));
         side.Children.Add(groups);
         side.Children.Add(search);
@@ -136,7 +138,16 @@ internal sealed partial class MainWindow : Window
         body.Children.Add(inspector);
         Content = PageUi.Rows("Auto,*,Auto", bar, body,
             new Border { Background = PageUi.Light, Padding = new Thickness(10, 7), Child = status });
-        ToolTip.SetTip(profiles, "● 表示已连接。切换连接时会保留查询和表页。");
+        profiles.ItemTemplate = new FuncDataTemplate<Profile>((p, _) =>
+        {
+            var label = PageUi.Label();
+            if (p == null) return label;
+            label.Foreground = PageUi.Ink;
+            string state = db?.Profile.Id == p.Id || background.ContainsKey(p.Id) ? "✓ " : "";
+            ProfileLabels.Set(label, p, state + ProfileLabels.Name(p));
+            return label;
+        });
+        ToolTip.SetTip(profiles, "✓ 表示已连接。切换连接时会保留查询和表页。");
         profiles.SelectionChanged += (_, _) =>
         {
             if (!updatingProfiles && !busy && profiles.SelectedIndex >= 0) SwitchProfile();
@@ -191,7 +202,7 @@ internal sealed partial class MainWindow : Window
         {
             closed = true;
             searchDelay.Stop();
-            lifetime.Cancel();
+            _ = lifetime.CancelAsync();
             inspector.Display(null, null);
             foreach (var tab in detached.Keys.ToArray()) CloseDetached(tab);
             foreach (var tab in tabs.Items.OfType<TabItem>()) Stop(tab);
@@ -266,8 +277,8 @@ internal sealed partial class MainWindow : Window
         updatingProfiles = true;
         saved.Clear();
         saved.AddRange(store!.Entries);
-        string Mark(Guid id, string title) => db?.Profile.Id == id || background.ContainsKey(id) ? "● " + title : title;
-        profiles.ItemsSource = new[] { Mark(Guid.Empty, "本地示例") }.Concat(saved.Select(p => Mark(p.Id, p.Name))).ToArray();
+        profiles.ItemsSource = new[] { new Profile { Id = Guid.Empty, Kind = DbKind.SQLite, Name = "本地示例" } }
+            .Concat(saved).ToArray();
         profiles.SelectedIndex = saved.FindIndex(p => p.Id == selected) + 1;
         updatingProfiles = false;
         UpdateActions();
@@ -280,7 +291,7 @@ internal sealed partial class MainWindow : Window
                 schemas.SelectedIndex, category, search.Text ?? "", tabs.Items.OfType<TabItem>().ToArray(),
                 tabs.SelectedIndex, inspected, catalogSchema == Schema ? catalog : null));
         db = null;
-        catalogLoad?.Cancel();
+        _ = catalogLoad?.CancelAsync();
         Inspect(null);
         // Unfocus the last editor before the visual tree is removed.
         if (tabs.ItemCount > 0) search.Focus();
@@ -336,7 +347,8 @@ internal sealed partial class MainWindow : Window
         schemas.IsEnabled = db != null && !busy;
         createSchema.IsVisible = db is { Profile.ReadOnly: false } && db.Profile.Kind != DbKind.SQLite;
         createSchema.IsEnabled = !busy;
-        context.Text = db == null ? "" : $"{db.Profile.Name}  /  {Schema}" + (db.Profile.ReadOnly ? "  ·  只读" : "");
+        createTable.IsEnabled = !busy && db is { Profile.ReadOnly: false } && Schema.Length > 0;
+        ProfileLabels.Set(context, db?.Profile, db == null ? "" : ProfileLabels.Location(db.Profile, Schema));
     }
 
     private async Task EditAsync(Profile? profile)
@@ -376,7 +388,7 @@ internal sealed partial class MainWindow : Window
     private async Task RemoveAsync()
     {
         if (db != null || Selected is not { } profile) return;
-        if (!await Dialogs.ConfirmAsync(this, "移除连接", $"移除“{profile.Name}”和本地保存的查询？数据库本身将保留。")) return;
+        if (!await Dialogs.ConfirmAsync(this, "移除连接", $"移除“{ProfileLabels.Name(profile)}”和本地保存的查询？数据库本身将保留。")) return;
         store!.Remove(profile.Id);
         Profiles(Guid.Empty);
         SwitchProfile();
@@ -485,7 +497,7 @@ internal sealed partial class MainWindow : Window
         UpdateActions();
         try
         {
-            if (NeedsConfirmation() && !await ConfirmCloseAsync(target.Profile.Name)) return false;
+            if (NeedsConfirmation() && !await ConfirmCloseAsync(ProfileLabels.Name(target.Profile))) return false;
             if (closed || db != target) return false;
             foreach (var tab in detached.Where(p => p.Value.Session == target).Select(p => p.Key).ToArray())
                 CloseDetached(tab);
@@ -504,7 +516,8 @@ internal sealed partial class MainWindow : Window
 
     private async Task<bool> LoadAsync()
     {
-        catalogLoad?.Cancel();
+        // Native ODBC cancellation may block while the driver finishes an operation.
+        _ = catalogLoad?.CancelAsync();
         var session = db;
         string schema = Schema;
         if (catalogSchema != schema)
@@ -523,7 +536,7 @@ internal sealed partial class MainWindow : Window
         try
         {
             var list = await session.ObjectsAsync(schema, request.Token);
-            if (request.IsCancellationRequested || session != db || Schema != schema) return false;
+            if (closed || request.IsCancellationRequested || session != db || Schema != schema) return false;
             catalog = list;
             catalogSchema = schema;
             RenderItems();
@@ -588,7 +601,7 @@ internal sealed partial class MainWindow : Window
         object? prior = (items.SelectedItem as ListBoxItem)?.Tag;
         items.ItemsSource = data;
         if (prior != null) items.SelectedItem = data.FirstOrDefault(item => Equals(item.Tag, prior));
-        status.Text = $"{db.Profile.Name}   /   {Schema}   /   {category}    ·    {data.Count:N0} 项" +
+        status.Text = $"{ProfileLabels.Location(db.Profile, Schema)}   /   {category}    ·    {data.Count:N0} 项" +
             (category == "查询" && data.Count == 0 ? "    新建查询后可按 Ctrl+S 保存" : "");
     }
 
@@ -712,7 +725,7 @@ internal sealed partial class MainWindow : Window
         store!.Save(new SavedQuery(source.Profile.Id, doc.Schema, name, query.Sql));
         tab.Tag = doc with { Title = name, SavedName = name };
         query.Dirty = false;
-        if (owner != this) owner.Title = $"{name}  ·  {source.Profile.Name} / {doc.Schema}";
+        if (owner != this) owner.Title = $"{name}  ·  {ProfileLabels.Location(source.Profile, doc.Schema)}";
         if (tab.Header is StackPanel header && header.Children[0] is TextBlock title)
         {
             title.Text = name;
@@ -774,13 +787,13 @@ internal sealed partial class MainWindow : Window
             tab = AddTab(new Document(schema, "表 · " + schema), grid);
         }
         else FocusTab(tab);
-        if (listLoads.TryGetValue(tab, out var prior)) prior.Cancel();
+        if (listLoads.TryGetValue(tab, out var prior)) _ = prior.CancelAsync();
         using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         listLoads[tab] = request;
         try
         {
             var data = await source.ObjectListAsync(schema, request.Token);
-            if (!request.IsCancellationRequested && SessionOf(tab) == source)
+            if (!closed && !request.IsCancellationRequested && SessionOf(tab) == source)
             {
                 ResultsGrid.Bind((DataGrid)tab.Content!, data);
                 TrimResults();
@@ -812,7 +825,7 @@ internal sealed partial class MainWindow : Window
 
     private void Stop(TabItem tab)
     {
-        if (listLoads.Remove(tab, out var request)) request.Cancel();
+        if (listLoads.Remove(tab, out var request)) _ = request.CancelAsync();
         if (tab.Content is QueryPage q) q.Stop();
         if (tab.Content is TablePage t) t.Stop();
     }

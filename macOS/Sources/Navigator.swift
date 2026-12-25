@@ -24,12 +24,16 @@ final class Node: NSObject {
     var relations = [Relation]()
     var relation:Relation?
     var query:SavedSQL?
+    var displayTitle: String { kind == .server ? profile.displayName : title }
     lazy var labelWidth: CGFloat = {
         let weight: NSFont.Weight = kind == .server || kind == .schema ? .semibold : .regular
-        return ceil((title as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:13,weight:weight)]).width)
+        return ceil((displayTitle as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:13,weight:weight)]).width)
     }()
     var afterFavoriteLoad: (() -> Void)?
     var afterLoad = [() -> Void]()
+    var reconnecting = false
+    // Main-thread generation. A job can start and finish while a new connection is opening.
+    var operation = UUID()
     var reloadRequested = false
     var loading = false
     var ready = false
@@ -123,7 +127,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
     func children(_ parent:Node?) -> [Node] {
         let key = keyword
         if let parent { return parent.matchingChildren(key) }
-        return key.isEmpty ? roots : roots.filter{$0.ready || $0.title.localizedCaseInsensitiveContains(key)}
+        return key.isEmpty ? roots : roots.filter{$0.ready || $0.displayTitle.localizedCaseInsensitiveContains(key)}
     }
     func outlineView(_ outlineView:NSOutlineView,numberOfChildrenOfItem item:Any?) -> Int { children(item as? Node).count }
     func outlineView(_ outlineView:NSOutlineView,child index:Int,ofItem item:Any?) -> Any { children(item as? Node)[index] }
@@ -133,7 +137,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
     }
     func outlineView(_ outlineView:NSOutlineView,viewFor tableColumn:NSTableColumn?,item:Any) -> NSView? {
         guard let n = item as? Node else { return nil }
-        let title = textLabel(n.title,13,Ink.dark,n.kind == .server || n.kind == .schema ? .semibold:.regular).flex()
+        let title = textLabel(n.displayTitle,13,n.kind == .server ? n.profile.environmentColor ?? Ink.dark : Ink.dark,n.kind == .server || n.kind == .schema ? .semibold:.regular).flex()
         let img = n.image
         var items:[NSView] = [icon(img.0,img.1,13).width(18),title]
         if n.kind.group || n.loading { items.append(textLabel(n.loading ? "…" : String(children(n).count),11,Ink.sub)) }
@@ -234,7 +238,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             }
         }
     }
-    func connected(_ r:Node,_ names:[String]) {
+    func connected(_ r:Node,_ names:[String], focus:Bool = true) {
         let p = r.profile
         let focused = selected?.profile.id == p.id
         let previous = focused ? selected?.schema : nil
@@ -246,7 +250,7 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             selected = first ?? r
             status.stringValue = "已连接到 \(p.name)    ·    \(names.count) 个库或模式"
         }
-        if focused && r.afterFavoriteLoad == nil {
+        if focus && focused && r.afterFavoriteLoad == nil {
             if let first { focusNode(first) }
             if current == nil && !demoOnOpen && first == nil { newQuery() }
         }
@@ -304,7 +308,6 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             do {
                 n.relations = try response.get(); n.ready = true
                 self.rebuild(n)
-                for p in self.pages where p.session === s && p.schema == n.title { p.editor?.suggestions = n.relations.map{$0.name} }
                 if self.demoOnOpen && s.profile.id == "demo" {
                     self.demoOnOpen = false
                     if let t = n.relations.first(where:{$0.name == "orders"}) { self.tablePage(s,t) }
@@ -352,7 +355,11 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         m.option("查看信息","info.circle"){[weak self] in self?.inspect(s,t); self?.showInspector(true,ddl:false) }
         m.option("查看 DDL","chevron.left.forwardslash.chevron.right"){[weak self] in self?.inspect(s,t); self?.showInspector(true,ddl:true) }
         m.option("查看结构","list.bullet.rectangle"){[weak self] in self?.tablePage(s,t,1)}
-        m.option("生成 SELECT","text.alignleft"){[weak self] in _ = self?.launch(s,t.schema,sql:"SELECT * FROM \(t.ref(s.profile.kind)) LIMIT 100;") }
+        m.option("生成 SELECT","text.alignleft"){[weak self] in
+            let k = s.profile.kind
+            let sql = k == .sqlServer ? "SELECT TOP (100) * FROM \(t.ref(k));" : "SELECT * FROM \(t.ref(k)) LIMIT 100;"
+            _ = self?.launch(s,t.schema,sql:sql)
+        }
     }
     func treeMenu(_ n:Node?) -> NSMenu {
         let m = NSMenu()
@@ -378,6 +385,9 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
             }
         } else { m.option("打开连接"){[weak self] in self?.connect(r)} }
         if n.kind == .server {
+            if r.ready {
+                m.option("重新连接…","arrow.triangle.2.circlepath"){ [weak self] in self?.reconnect(r) }.isEnabled = !r.reconnecting
+            }
             m.option("编辑连接…","slider.horizontal.3"){[weak self] in self?.settings(r)}
             m.option("移除连接…","trash"){ [weak self] in
                 guard let self, ask("移除「\(r.title)」？","会移除本地连接及其保存的查询，数据库和文件不受影响。",accept:"移除",destructive:true), self.disconnect(r) else { return }

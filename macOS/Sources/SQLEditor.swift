@@ -28,7 +28,7 @@ INHERITS INITIALLY INSTEAD INT2 INT4 INT8 JSON JSONB LANGUAGE LINESTRING LOCAL L
 MEDIUMBLOB MEDIUMINT MEDIUMTEXT MONEY NATIONAL NCHAR NONE NUMBER NVARCHAR OPTION OWNER PARSER PARTIAL
 POINT POLICY POLYGON RECORD REINDEX REPLICA RESTART RETURNS ROW_FORMAT RULE SECURITY SEQUENCE SIGNED SMALLSERIAL
 SPATIAL STORED STRICT TABLESPACE TIMEZONE TIMESTAMPTZ TINYBLOB TINYTEXT UNLOGGED UUID VALID VARBINARY
-VARCHAR2 VARYING VISIBLE WITHIN XML ZEROFILL ZONE
+DATETIME2 DATETIMEOFFSET UNIQUEIDENTIFIER ROWVERSION TOP EXEC VARCHAR2 VARYING VISIBLE WITHIN XML ZEROFILL ZONE
 """.split(whereSeparator: { $0.isWhitespace }).map(String.init))
 
 struct SQLToken {
@@ -254,7 +254,7 @@ private final class SQLTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 && !hasMarkedText() {
-            complete(nil)
+            owner?.requestCompletion()
         } else {
             super.keyDown(with: event)
         }
@@ -331,7 +331,10 @@ private final class SQLLineNumbers: NSView {
 final class SQLEditor: NSView, NSTextViewDelegate {
     var onRun: ((Bool) -> Void)?
     var onChange: (() -> Void)?
-    var suggestions: [String] = []
+    var relations: (() -> [Relation])?
+    var lookup: ((String, String?, @escaping ([String]) -> Void) -> Void)?
+    private var fieldNames: [String] = []
+    private var qualified = false
     private let editor = SQLTextView(frame: .zero)
     private let numbers = SQLLineNumbers()
     private let scroll = NSScrollView()
@@ -431,17 +434,20 @@ final class SQLEditor: NSView, NSTextViewDelegate {
 
     func focus() { window?.makeFirstResponder(editor) }
 
-    func selectedSQL() -> String {
+    func selectedSQL(batch: Bool = false) -> String {
         let raw = text as NSString
         let selection = editor.selectedRange()
         if selection.length > 0 {
             let selected = raw.substring(with: selection).trimmingCharacters(in: .whitespacesAndNewlines)
             if !selected.isEmpty { return selected }
         }
-        return currentSQL(text, at: selection.location)
+        return batch ? text : currentSQL(text, at: selection.location)
     }
 
+    var canFormat = true
+
     func formatSQL() {
+        guard canFormat else { NSSound.beep(); return }
         let selection = editor.selectedRange()
         let raw = text as NSString
         let range = selection.length > 0 ? selection : NSRange(location: 0, length: raw.length)
@@ -460,6 +466,32 @@ final class SQLEditor: NSView, NSTextViewDelegate {
     func insert(_ string: String) {
         focus()
         editor.insertText(string, replacementRange: editor.selectedRange())
+    }
+
+    func requestCompletion() {
+        let range = editor.selectedRange()
+        guard range.length == 0, text.utf8.count <= 65536, let lookup else { editor.complete(nil); return }
+        let prefix = (text as NSString).substring(to: range.location)
+        let suffix = prefix.suffix(260)
+        let word = suffix.reversed().prefix { $0.isLetter || $0.isNumber || $0 == "_" }
+        let left = suffix.dropLast(word.count)
+        let qualifier = left.last == "." ? String(left.dropLast().reversed().prefix {
+            $0.isLetter || $0.isNumber || $0 == "_"
+        }.reversed()) : nil
+        let source = text
+        lookup(currentSQL(source, at: range.location), qualifier) { [weak self] fields in
+            guard let self, self.window?.firstResponder === self.editor,
+                  self.editor.selectedRange() == range, self.text == source else { return }
+            self.fieldNames = fields
+            self.qualified = qualifier != nil && !fields.isEmpty
+            self.editor.complete(nil)
+            self.fieldNames = []
+            self.qualified = false
+        }
+    }
+
+    var selectedText: String {
+        (text as NSString).substring(with: editor.selectedRange())
     }
 
     func findText() {
@@ -507,9 +539,19 @@ final class SQLEditor: NSView, NSTextViewDelegate {
 
     func textView(_ textView: NSTextView, completions words: [String], forPartialWordRange charRange: NSRange, indexOfSelectedItem index: UnsafeMutablePointer<Int>?) -> [String] {
         let prefix = (textView.string as NSString).substring(with: charRange).lowercased()
-        let values = suggestions + sqlKeywords.sorted() + sqlFunctions.sorted()
-        var seen: Set<String> = []
-        return values.filter { $0.lowercased().hasPrefix(prefix) && seen.insert($0).inserted }
+        var values = [String](), seen = Set<String>()
+        func add(_ value: String) {
+            if value.lowercased().hasPrefix(prefix), seen.insert(value).inserted { values.append(value) }
+        }
+        for value in fieldNames { add(value) }
+        if !qualified {
+            for word in sqlKeywords.sorted() + sqlFunctions.sorted() { add(word) }
+            for table in relations?() ?? [] {
+                if values.count >= 512 { break }
+                add(table.name)
+            }
+        }
+        return values
     }
 }
 

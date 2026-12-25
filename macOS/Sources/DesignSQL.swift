@@ -28,6 +28,12 @@ struct DesignColumn: Equatable {
     }
 }
 
+extension DBKind {
+    static let sqlServerTypes = ["BIGINT", "INT", "SMALLINT", "TINYINT", "BIT", "DECIMAL(12,2)", "FLOAT",
+                                 "DATE", "DATETIME2(3)", "DATETIMEOFFSET", "TIME", "NVARCHAR(255)", "VARCHAR(255)",
+                                 "VARBINARY(256)", "UNIQUEIDENTIFIER"]
+}
+
 enum DesignSQL {
     static func changes(_ kind: DBKind, table: Relation, original: [Field], columns: [DesignColumn],
                         ddl: String, comment: String) throws -> String {
@@ -62,6 +68,24 @@ enum DesignSQL {
         for column in columns {
             let id = kind.id(column.name)
             if let field = column.original {
+                if kind == .sqlServer {
+                    guard column == DesignColumn(field) || (!field.pk && !field.generated && field.name == column.name &&
+                          field.defaultValue == column.defaultValue && column.pk == field.pk && !column.autoIncrement) else {
+                        throw DBError("SQL Server 现有普通字段仅支持修改类型和可空性。")
+                    }
+                    if column.definitionChanged {
+                        let type = try checkedType(column.type)
+                        var definition = type
+                        if let collation = field.collation,
+                           type.range(of: #"(?i)^(?:n?var)?(?:n?char)\b"#,options:.regularExpression) != nil {
+                            guard matches(collation, "[A-Za-z0-9_]+") else { throw DBError("无法保留此字段的排序规则，请使用 SQL 编辑器。") }
+                            definition += " COLLATE " + collation
+                        }
+                        definition += column.nullable ? " NULL" : " NOT NULL"
+                        statements.append("ALTER TABLE \(ref) ALTER COLUMN \(id) \(definition);")
+                    }
+                    continue
+                }
                 guard !added, !column.definitionChanged, field.pk == column.pk else {
                     throw DBError("此数据库支持在末尾添加字段、改名或删除字段。其他结构更改请使用 SQL 编辑器。")
                 }
@@ -73,13 +97,18 @@ enum DesignSQL {
                 guard !column.autoIncrement, !column.pk else { throw DBError("添加主键或自增字段请使用 SQL 编辑器。") }
                 var definition = try checkedType(column.type)
                 if !column.nullable { definition += " NOT NULL" }
+                else if kind == .sqlServer { definition += " NULL" }
                 if let value = column.defaultValue {
                     guard matches(value, #"(?i)(?:[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)|TRUE|FALSE|NULL|CURRENT_(?:DATE|TIME|TIMESTAMP)|'(?:[^']|'')*')"#) else {
                         throw DBError("字段「\(column.name)」的默认值应为数字、带单引号的文本、布尔值或时间常量。")
                     }
-                    definition += " DEFAULT " + value
+                    if kind == .sqlServer && ["TRUE","FALSE","CURRENT_DATE","CURRENT_TIME"].contains(value.uppercased()) {
+                        throw DBError("请使用 SQL Server 支持的默认值，例如 0、1 或 CURRENT_TIMESTAMP。")
+                    }
+                    definition += " DEFAULT " + (kind == .sqlServer && value.hasPrefix("'") ? "N" : "") + value
                 }
-                statements.append("ALTER TABLE \(ref) ADD COLUMN \(id) \(definition);")
+                let add = kind == .sqlServer ? "ADD" : "ADD COLUMN"
+                statements.append("ALTER TABLE \(ref) \(add) \(id) \(definition);")
             }
             if column.comment != (column.original?.comment ?? "") {
                 guard kind == .postgres else { throw DBError("SQLite 不支持字段注释。") }
@@ -88,6 +117,7 @@ enum DesignSQL {
             }
         }
         for field in dropped {
+            if kind == .sqlServer && (field.pk || field.generated) { throw DBError("请在 SQL 编辑器中检查主键或生成列的删除操作。") }
             if kind == .sqlite && field.pk { throw DBError("SQLite 不能直接删除主键字段，请在 SQL 编辑器中重建表。") }
             statements.append("ALTER TABLE \(ref) DROP COLUMN \(kind.id(field.name));")
         }

@@ -42,6 +42,40 @@ enum TableSQL {
         return " WHERE (" + parts.joined(separator: " ") + ")"
     }
 
+    static func cellFilter(_ field: Field, value: String?, excluding: Bool) -> String? {
+        // This is editor input, not a SQL fragment. predicate() validates it and quotes
+        // the resulting names and values for the actual destination dialect.
+        let name = DBKind.sqlite.id(field.name)
+        guard !name.contains(";"), !name.contains("\0"), !name.contains(where: \.isNewline) else { return nil }
+        guard let value else { return name + (excluding ? " IS NOT NULL" : " IS NULL") }
+        guard !field.binary, value.utf8.count <= 4096, !value.contains(";"), !value.contains("\0"),
+              !value.contains(where: \.isNewline), !value.contains("\u{FFFD}"), !value.hasSuffix(" bytes⟩") else { return nil }
+        let numeric = ["INT","BIGINT","INTEGER","SMALLINT","TINYINT","MEDIUMINT","INT2","INT4","INT8"].contains(
+            String(field.type.uppercased().prefix(while: { $0.isLetter || $0.isNumber })))
+        let operand = numeric && (Int64(value) != nil || UInt64(value) != nil) ? value : DBKind.sqlite.literal(value)
+        return excluding ? "(\(name) <> \(operand) OR \(name) IS NULL)" : name + " = " + operand
+    }
+
+    static func verifyTarget(_ db: SQLConnection, _ kind: DBKind, _ table: Relation) throws {
+        let name = kind.literal(table.name)
+        let sql: String
+        switch kind {
+        case .mysql, .postgres:
+            sql = "SELECT table_type FROM information_schema.tables WHERE table_schema=" +
+                kind.literal(table.schema) + " AND table_name=" + name
+        case .sqlite:
+            sql = "SELECT type FROM main.sqlite_schema WHERE type IN ('table','view') AND name=" + name
+        case .sqlServer:
+            sql = "SELECT type_desc FROM sys.objects WHERE type IN ('U','V') AND object_id=OBJECT_ID(" +
+                kind.literal(table.ref(kind)) + ")"
+        }
+        let metadata = try db.run(sql, limit: 2)
+        guard metadata.rows.count == 1, let type = metadata.rows[0].first ?? nil,
+              type.uppercased().contains("VIEW") == table.view else {
+            throw DBError("对象已不存在或类型已变化，请刷新连接树并重新打开。")
+        }
+    }
+
     static func select(_ table: Relation, _ k: DBKind, _ fields: [Field], filter: String,
                        sort: String?, ascending: Bool, limit: Int, offset: Int) throws -> String {
         guard !fields.isEmpty else { throw DBError("未读取到字段，请检查表结构和访问权限。") }
@@ -52,6 +86,10 @@ enum TableSQL {
         if let sort, names.contains(sort) { order.append(k.id(sort) + (ascending ? " ASC" : " DESC")) }
         order += fields.filter { $0.pk && $0.name != sort }.map { k.id($0.name) }
         if !order.isEmpty { sql += " ORDER BY " + order.joined(separator: ", ") }
+        if k == .sqlServer {
+            if order.isEmpty { sql += " ORDER BY (SELECT NULL)" }
+            return sql + " OFFSET \(offset) ROWS FETCH NEXT \(limit) ROWS ONLY"
+        }
         return sql + " LIMIT \(limit) OFFSET \(offset)"
     }
 
@@ -98,8 +136,29 @@ enum TableSQL {
 }
 
 private final class TableSurface: NSView {
-    let ddl = NSTextView()
-    let viewer = NSScrollView()
+    private var ddlScroll: NSScrollView?
+    func displayDDL(_ sql: String?) {
+        if let scroll = ddlScroll { scroll.removeFromSuperview(); ddlScroll = nil }
+        guard let sql else { return }
+        let viewer = NSScrollView()
+        let ddl = NSTextView()
+        viewer.hasVerticalScroller = true
+        viewer.autohidesScrollers = true
+        ddl.isEditable = false
+        ddl.isRichText = false
+        ddl.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        ddl.textColor = Ink.dark
+        ddl.textContainerInset = NSSize(width: 15, height: 15)
+        ddl.autoresizingMask = .width
+        ddl.textContainer?.widthTracksTextView = true
+        viewer.documentView = ddl
+        content.fill(viewer)
+        ddlScroll = viewer
+        ddl.string = sql.isEmpty ? "未读取到 DDL" : sql
+        highlightSQL(ddl)
+        ddl.scrollToBeginningOfDocument(nil)
+    }
+    let content = NSView().flex(.vertical)
     let insert = button("新增", "plus.circle", Ink.green) {}
     let duplicate = button("复制行", "plus.square.on.square", Ink.blue) {}
     let remove = button("删除", "trash", .systemRed) {}
@@ -123,9 +182,31 @@ extension Page {
     private var kind: DBKind { session.profile.kind }
     private var pageSize: Int { Int(sizePicker.titleOfSelectedItem ?? "") ?? 100 }
 
+    // An offscreen NSTableView isn't the only large object: AppKit also keeps
+    // backing stores for its toolbars. Keep the grid model, controls with user
+    // input and pagination state. Rebuilding the chrome never contacts the DB.
+    func parkTable() {
+        guard let bar = surface, job == nil, view.window == nil, bar.displayedMode == 0 else { return }
+        parkedTable = (bar.sql, bar.more)
+        bar.removeFromSuperview()
+    }
+
+    func restoreTable() {
+        guard let state = parkedTable, let table else { return }
+        makeTable(table)
+        parkedTable = nil
+        surface?.more = state.more
+        surface?.sql = state.sql
+        updateActions()
+    }
+
     func makeTable(_ relation: Relation) {
         table = relation
         let bar = TableSurface()
+        if parkedTable == nil {
+            sizePicker.width(76)
+            progress.width(16).height(16)
+        }
         view.fill(bar)
         mode.selectedSegment = 0
         mode.target = self
@@ -179,26 +260,37 @@ extension Page {
             self.filter.stringValue = ""
             self.applyFilter()
         }
-        bar.filters.fill(column([row([filter, apply, reset], 6, 12).height(32), NSView().height(7)]))
+        let find = button("", "magnifyingglass", tip: "查找当前页  ⌘F") { [weak self] in self?.grid.find() }
+        bar.filters.fill(column([row([filter, apply, reset, separator(), find], 6, 12).height(32), NSView().height(7)]))
         bar.paging.fill(row([bar.first, bar.back, bar.page, bar.next, separator(14),
-                            textLabel("每页", 12, Ink.sub), sizePicker.width(76)], 5))
+                            textLabel("每页", 12, Ink.sub), sizePicker], 5))
         bar.access.flex()
-        let footer = row([bar.paging, countLabel, progress.width(16).height(16), space(), bar.access], 8, 11).height(35).bg(Ink.gray)
-        bar.viewer.hasVerticalScroller = true
-        bar.viewer.autohidesScrollers = true
-        bar.ddl.isEditable = false
-        bar.ddl.isRichText = false
-        bar.ddl.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        bar.ddl.textColor = Ink.dark
-        bar.ddl.textContainerInset = NSSize(width: 15, height: 15)
-        bar.ddl.autoresizingMask = .width
-        bar.ddl.textContainer?.widthTracksTextView = true
-        bar.viewer.documentView = bar.ddl
-        let content = NSView().flex(.vertical)
+        let footer = row([bar.paging, countLabel, progress, space(), bar.access], 8, 11).height(35).bg(Ink.gray)
+        let content = bar.content
         content.fill(grid.flex(.vertical))
-        content.fill(bar.viewer)
         bar.fill(column([top, bar.filters, line(), content, line(), footer]))
         grid.onSelectionChange = { [weak self] in self?.updateActions() }
+        grid.onFilter = { [weak self] menu, row, col in
+            guard let self, self.job == nil, self.mode.selectedSegment == 0, !self.result.truncated,
+                  self.fields.indices.contains(col), self.result.rows.indices.contains(row),
+                  self.result.rows[row].indices.contains(col) else { return }
+            let field = self.fields[col], value = self.result.rows[row][col], original = self.session
+            for exclude in [false, true] {
+                guard let condition = TableSQL.cellFilter(field, value: value, excluding: exclude) else { continue }
+                let label = exclude ? "追加排除条件" : "追加匹配条件"
+                menu.option(label + " · " + field.name, "line.3.horizontal.decrease.circle") { [weak self] in
+                    guard let self, self.mode.selectedSegment == 0, self.job == nil, self.session === original,
+                          self.fields.indices.contains(col), self.fields[col] == field,
+                          self.result.rows.indices.contains(row), self.result.rows[row].indices.contains(col),
+                          self.result.rows[row][col] == value else { return }
+                    let previous = self.filter.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+                        .replacingOccurrences(of: #"(?i)^WHERE\s+"#, with: "", options:.regularExpression)
+                    self.filter.stringValue = previous.isEmpty ? condition : "(\(previous)) AND " + condition
+                    self.view.window?.makeFirstResponder(self.filter)
+                    self.setNote("已追加 WHERE 条件，按回车后向数据库查询。")
+                }
+            }
+        }
         grid.onSort = { [weak self] field in
             guard let self, self.job == nil, self.mode.selectedSegment == 0 else { return }
             self.ascending = field == self.sortColumn ? !self.ascending : true
@@ -222,7 +314,7 @@ extension Page {
     }
 
     private var writableTable: Bool {
-        mode.selectedSegment == 0 && table?.view == false && !session.profile.readOnly && !fields.isEmpty
+        kind != .sqlServer && mode.selectedSegment == 0 && table?.view == false && !session.profile.readOnly && !fields.isEmpty
     }
 
     private func updateActions() {
@@ -230,10 +322,9 @@ extension Page {
         let data = mode.selectedSegment == 0
         let ddl = mode.selectedSegment == 3
         let selected = grid.selectedRows
-        b.tools.isHidden = !data
+        b.tools.isHidden = !data || kind == .sqlServer
         b.paging.isHidden = !data
         b.filters.isHidden = !data
-        b.viewer.isHidden = !ddl
         grid.isHidden = ddl
         b.copyDDL.isHidden = !ddl
         b.copyDDL.isEnabled = !b.sql.isEmpty
@@ -254,24 +345,36 @@ extension Page {
         b.access.toolTip = b.access.stringValue
     }
 
-    func releaseTableRows() -> Int {
-        guard let b = surface, b.displayedMode == 0, job == nil, !dirty, view.window == nil,
-              !result.rows.isEmpty else { return 0 }
-        let bytes = result.estimatedBytes
-        let message = "已释放后台表数据，按 ⌘R 刷新当前页。"
-        result = QueryResult(message: message)
+    func resetTable(_ notice: String) {
+        awaitingRefresh = true
+        mode.selectedSegment = 0
+        surface?.displayedMode = 0
+        surface?.displayDDL(nil)
         fields.removeAll()
         grid.onEdit = nil
+        grid.rowOffset = 0
+        result = QueryResult(message: notice)
         grid.display(result)
+        if parkedTable != nil { parkedTable = ("",false) }
+        surface?.more = false
+        surface?.sql = ""
         countLabel.stringValue = "待刷新"
         updateActions()
-        setNote(message)
+        setNote(notice)
+    }
+
+    func releaseTableRows() -> Int {
+        guard (surface?.displayedMode == 0 || parkedTable != nil), job == nil, !dirty, view.window == nil,
+              !result.rows.isEmpty else { return 0 }
+        let bytes = result.estimatedBytes
+        resetTable("已释放后台表数据，按 ⌘R 刷新当前页。")
         return bytes
     }
 
     func loadTable() {
         guard let relation = table, let b = surface else { return }
         guard job == nil else { mode.selectedSegment = b.displayedMode; return }
+        let verify = awaitingRefresh
         let section = mode.selectedSegment, k = kind, s = session
         let size = pageSize, offset = pageNumber * size
         let condition = filter.stringValue, sort = sortColumn, asc = ascending
@@ -280,7 +383,7 @@ extension Page {
         b.displayedMode = section
         b.sql = ""
         b.more = false
-        b.ddl.string = ""
+        b.displayDDL(nil)
         fields.removeAll()
         result = QueryResult()
         grid.onEdit = nil
@@ -289,14 +392,21 @@ extension Page {
         updateActions()
 
         work({ db -> ([Field], QueryResult, String) in
-            let fields = try Catalog.fields(db, k, relation)
+            if verify { try TableSQL.verifyTarget(db,k,relation) }
+            let fields = section <= 1 ? try Catalog.fields(db, k, relation) : []
             try s.ensureRunning()
             switch section {
             case 1:
+                var labels = ["字段名", "类型", "主键", "允许空值", "默认值", "其他属性", "注释"]
+                if k == .mysql { labels.append("字符集") }
+                if k == .mysql || k == .sqlServer { labels.append("排序规则") }
                 let rows = fields.map { f -> [String?] in
-                    [f.name, f.type, f.pk ? "是" : "", f.nullable ? "是" : "否", f.defaultValue, f.extra, f.comment]
+                    var cells: [String?] = [f.name, f.type, f.pk ? "是" : "", f.nullable ? "是" : "否", f.defaultValue, f.extra, f.comment]
+                    if k == .mysql { cells.append(f.charset) }
+                    if k == .mysql || k == .sqlServer { cells.append(f.collation) }
+                    return cells
                 }
-                return (fields, QueryResult(columns: ["字段名", "类型", "主键", "允许空值", "默认值", "其他属性", "注释"], rows: rows), "")
+                return (fields, QueryResult(columns: labels, rows: rows), "")
             case 2:
                 return (fields, try Catalog.indexes(db, k, relation), "")
             case 3:
@@ -313,6 +423,7 @@ extension Page {
         }) { [weak self] info in
             guard let self, let b = self.surface else { return }
             let (fields, data, sql) = info
+            self.awaitingRefresh = false
             self.fields = fields
             self.result = data
             b.sql = sql
@@ -331,9 +442,7 @@ extension Page {
                 }
                 self.countLabel.stringValue = count == 0 ? "0 条记录" : "第 \(offset + 1) – \(offset + count) 条记录"
             } else if section == 3 {
-                b.ddl.string = sql.isEmpty ? "未读取到 DDL" : sql
-                highlightSQL(b.ddl)
-                b.ddl.scrollToBeginningOfDocument(nil)
+                b.displayDDL(sql)
                 self.countLabel.stringValue = relation.view ? "视图定义" : "表定义"
             } else {
                 self.grid.display(data, rowToolTips: section == 1 ? fields.map(\.comment) : [])
@@ -352,9 +461,9 @@ extension Page {
             warn("需要完整的主键值才能修改记录。")
             return
         }
-        let field = fields[column], old = result.rows[row][column]
+        let field = fields[column], old = result.rows[row][column], original = session
         RecordDialog.edit(field, value: old) { [weak self] value in
-            guard let self, old != value else { return }
+            guard let self, self.session === original, old != value else { return }
             if field.pk && !ask("修改主键？", "表「\(table.name)」的主键字段「\(field.name)」将被修改。", accept: "修改", destructive: true) { return }
             let k = self.kind
             self.writeRecord("UPDATE " + table.ref(k) + " SET " + k.id(field.name) + " = " + k.literal(value) + predicate)
@@ -369,8 +478,9 @@ extension Page {
                   result.rows.indices.contains(index), result.columns == fields.map(\.name) else { return }
             original = result.rows[index]
         }
+        let target = session
         RecordDialog.insert(fields, copy: original) { [weak self] values in
-            guard let self else { return }
+            guard let self, self.session === target else { return }
             let k = self.kind
             let keys = self.fields.map(\.name).filter { values.keys.contains($0) }
             var sql = "INSERT INTO " + table.ref(k)
@@ -388,7 +498,7 @@ extension Page {
         let selected = grid.selectedRows
         guard job == nil, writableTable, let table, let predicate = TableSQL.whereKeys(kind, fields, result, selected) else { return }
         guard ask("删除选中的 \(selected.count) 条记录？",
-                  "\(session.profile.name) / \(table.schema) / \(table.name)\n将按主键删除，操作可能无法撤销。",
+                  "\(session.profile.location(table.schema)) / \(table.name)\n将按主键删除，操作可能无法撤销。",
                   accept: "删除", destructive: true) else { return }
         writeRecord("DELETE FROM " + table.ref(kind) + predicate,
                     previous: selected.count == result.rows.count && !((surface?.more) ?? false))
@@ -396,8 +506,11 @@ extension Page {
 
     private func writeRecord(_ sql: String, previous: Bool = false) {
         guard job == nil, writableTable, let table else { return }
+        if session.profile.environment == "正式", !sql.hasPrefix("DELETE "),
+           !ask("确认写入正式环境？", session.profile.location(table.schema) + " / " + table.name, accept: "确认写入", destructive: true) { return }
         let k = kind, expected = fields, s = session
         work({ db -> Int in
+            try TableSQL.verifyTarget(db,k,table)
             let current = try Catalog.fields(db, k, table)
             guard current.count == expected.count && zip(current, expected).allSatisfy({
                 $0.name == $1.name && $0.type == $1.type && $0.pk == $1.pk && $0.generated == $1.generated

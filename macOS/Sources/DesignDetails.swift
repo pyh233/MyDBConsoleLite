@@ -36,6 +36,7 @@ enum DesignDetails {
 
     private static func indexes(_ db: SQLConnection, _ k: DBKind, _ t: Relation) throws -> QueryResult {
         switch k {
+        case .sqlServer: return try Catalog.indexes(db,k,t)
         case .mysql:
             // SHOW INDEX exposes functional key parts on MySQL 8. Older MySQL and
             // MariaDB servers can omit Expression and other optional columns.
@@ -102,6 +103,14 @@ enum DesignDetails {
     private static func foreignKeys(_ db: SQLConnection, _ k: DBKind, _ t: Relation) throws -> QueryResult {
         let sql: String
         switch k {
+        case .sqlServer:
+            sql = """
+            SELECT fk.name, COL_NAME(fc.parent_object_id,fc.parent_column_id), OBJECT_SCHEMA_NAME(fc.referenced_object_id),
+                   OBJECT_NAME(fc.referenced_object_id), COL_NAME(fc.referenced_object_id,fc.referenced_column_id),
+                   fk.update_referential_action_desc, fk.delete_referential_action_desc
+            FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fc ON fc.constraint_object_id=fk.object_id
+            WHERE fk.parent_object_id=OBJECT_ID(\(k.literal(t.ref(k)))) ORDER BY fk.name, fc.constraint_column_id
+            """
         case .mysql:
             sql = """
             SELECT f.CONSTRAINT_NAME, f.COLUMN_NAME, f.REFERENCED_TABLE_SCHEMA,
@@ -140,7 +149,7 @@ enum DesignDetails {
             ORDER BY f.id, f.seq
             """
         }
-        let headers = [k == .sqlite ? "编号" : "名称", "字段", k == .postgres ? "引用模式" : "引用数据库",
+        let headers = [k == .sqlite ? "编号" : "名称", "字段", k == .postgres || k == .sqlServer ? "引用模式" : "引用数据库",
                        "引用表", "引用字段", "更新时", "删除时"]
         return try grouped(db.run(sql, limit: 5000), columns: headers, lists: [1, 4])
     }
@@ -148,6 +157,12 @@ enum DesignDetails {
     private static func triggers(_ db: SQLConnection, _ k: DBKind, _ t: Relation) throws -> QueryResult {
         let sql: String
         switch k {
+        case .sqlServer:
+            sql = """
+            SELECT name AS [名称], is_disabled AS [已禁用], is_instead_of_trigger AS [替代执行],
+                   OBJECT_DEFINITION(object_id) AS [SQL] FROM sys.triggers
+            WHERE parent_id=OBJECT_ID(\(k.literal(t.ref(k)))) ORDER BY name
+            """
         case .mysql:
             sql = """
             SELECT TRIGGER_NAME AS "名称", ACTION_TIMING AS "时机", EVENT_MANIPULATION AS "事件",

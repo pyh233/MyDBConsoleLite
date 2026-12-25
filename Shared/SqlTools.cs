@@ -14,17 +14,18 @@ internal static class SqlTools
         |(?<word>[\p{L}_][\w$]*)|(?<space>\s+)|(?<other>.)
         """, RegexOptions.IgnorePatternWhitespace | RegexOptions.Singleline, TimeSpan.FromSeconds(1));
 
-    internal static string Where(string filter)
+    internal static string Where(string filter, DbKind kind = DbKind.SQLite)
     {
         filter = filter.Trim();
         if (filter.Length == 0) return "";
         int depth = 0;
         static Exception Invalid() => new ArgumentException("请只输入一个 WHERE 条件，例如 id > 10 AND status = '完成'。");
-        if (filter.Length > 8192 || filter.IndexOfAny([';', '\0', '\\', '$', '@', '[', ']']) >= 0)
+        if (filter.Length > 8192 || filter.IndexOfAny([';', '\0', '\\', '$', '@']) >= 0 ||
+            kind != DbKind.SqlServer && filter.IndexOfAny(['[', ']']) >= 0)
             throw Invalid();
         foreach (Match m in Tokens.Matches(filter))
         {
-            if (m.Groups["comment"].Success || m.Value is "'" or "\"" or "`") throw Invalid();
+            if (m.Groups["comment"].Success || m.Value is "'" or "\"" or "`" or "[" or "]") throw Invalid();
             if (m.Value == "(") depth++;
             if (m.Value == ")" && --depth < 0) throw Invalid();
             if (m.Groups["word"].Success && m.Value.ToUpperInvariant() is
@@ -39,6 +40,7 @@ internal static class SqlTools
 
     public static string Explain(DbKind kind, string sql)
     {
+        if (kind == DbKind.SqlServer) throw new NotSupportedException("SQL Server 不支持 EXPLAIN。");
         string query = sql.Trim().TrimEnd(';').TrimEnd();
         bool first = true;
         foreach (Match m in Tokens.Matches(query))

@@ -21,6 +21,7 @@ final class Console: NSObject, NSWindowDelegate {
     #else
     private var inspectorEnabled = !UserDefaults.standard.bool(forKey:"hideInspector")
     #endif
+    var fieldCompletion = true
     var profiles: [Profile] = Store.read("profiles.json",[])
     var saved: [SavedSQL] = Store.read("queries.json",[])
     var history: [(String,String,String,String)] = []
@@ -184,19 +185,22 @@ final class Console: NSObject, NSWindowDelegate {
         let previous = mainPage
         body.subviews.forEach{$0.removeFromSuperview()}
         if let previous, previous !== page, floating[previous] == nil, pages.contains(previous) {
+            previous.cancelFields()
             previous.grid.parkViewport()
         }
         mainPage = page
         if let page {
+            page.restoreTable()
             body.fill(page.view)
             page.grid.restoreViewport()
             let p = page.session.profile
-            activeLabel.stringValue = p.name + (p.readOnly ? " · 只读" : "  /  " + page.schema)
-            activeLabel.toolTip = p.detail
+            activeLabel.stringValue = p.location(page.schema) + (p.readOnly ? " · 只读" : "")
+            activeLabel.textColor = p.environmentColor ?? Ink.dark
+            activeLabel.toolTip = activeLabel.stringValue + "\n" + p.detail
             status.stringValue = page.note
             statusSide.stringValue = p.kind.rawValue + "    " + (page.table?.name ?? page.designer?.table.name ?? page.category?.rawValue ?? "SQL")
             statusSide.toolTip = statusSide.stringValue
-            indicator.image = symbol("circle.fill",Ink.green,8)
+            indicator.image = symbol("circle.fill",p.environmentColor ?? Ink.green,8)
             if let node = schemaNode(p.id,page.schema) { selected = node }
         } else {
             let panel = column([icon("cylinder.split.1x2",Ink.blue,46).height(61),textLabel("MyDBConsole Lite",23,Ink.dark,.semibold),textLabel("从左侧选择连接，或新建一个数据库连接",13,Ink.sub),row([space(),button("新建连接","plus.circle.fill",Ink.blue){[weak self] in self?.settings(nil)},space()]).height(38)],10)
@@ -205,6 +209,8 @@ final class Console: NSObject, NSWindowDelegate {
             panel.centerXAnchor.constraint(equalTo:body.centerXAnchor).isActive = true
             panel.centerYAnchor.constraint(equalTo:body.centerYAnchor).isActive = true
             activeLabel.stringValue = "MyDBConsole Lite"
+            activeLabel.textColor = Ink.dark
+            activeLabel.toolTip = nil
             indicator.image = symbol("circle.fill",Ink.sub,8)
             status.stringValue = "就绪"; statusSide.stringValue = ""
         }
@@ -217,9 +223,11 @@ final class Console: NSObject, NSWindowDelegate {
     func trimTableCache() {
         let budget = 96 * 1024 * 1024
         var excess = pages.reduce(0) { $0 + $1.cachedBytes } - budget
-        guard excess > 0 else { return }
         let inactive = pages.filter { $0 !== mainPage && floating[$0] == nil && $0.table != nil }
-        for page in inactive.sorted(by: { $0.lastViewed < $1.lastViewed }) {
+            .sorted { $0.lastViewed < $1.lastViewed }
+        for page in inactive.dropLast(2) where page.parkedTable == nil { page.parkTable() }
+        guard excess > 0 else { return }
+        for page in inactive {
             excess -= page.releaseTableRows()
             if excess <= 0 { break }
         }
@@ -230,16 +238,16 @@ final class Console: NSObject, NSWindowDelegate {
         for (page,child) in floating { updateFloatingTitle(page,child) }
         for page in mainPages {
             let isActive = page === mainPage
-            let name = (page.dirty ? "• " : "") + String(page.name.prefix(22))
+            let name = (page.dirty ? "• " : "") + page.session.profile.environmentPrefix + String(page.name.prefix(22))
             if let item = page.tabItem, item.active == isActive, item.name == page.name, item.dirty == page.dirty {
                 desired.append(contentsOf: [item.view,item.divider])
                 if isActive { chosen = item.view }
                 continue
             }
-            let title = button(name,page.designer != nil ? "square.and.pencil" : page.table == nil ? "doc.text":"tablecells",isActive ? Ink.blue:Ink.sub,tip:page.session.profile.name + " / " + page.name) { [weak self, weak page] in self?.activate(page) }
+            let title = button(name,page.designer != nil ? "square.and.pencil" : page.table == nil ? "doc.text":"tablecells",page.session.profile.environmentColor ?? (isActive ? Ink.blue:Ink.sub),tip:page.session.profile.location(page.schema) + " / " + page.name) { [weak self, weak page] in self?.activate(page) }
             let close = button("","xmark",Ink.sub,tip:"关闭  ⌘W") { [weak self,weak page] in if let page { self?.remove(page) } }
             close.image = symbol("xmark",Ink.sub,10)
-            let tab = column([NSView().height(2).bg(isActive ? Ink.blue:.clear),row([title,close],2,5).height(34)]).bg(isActive ? .white : Ink.tab)
+            let tab = column([NSView().height(2).bg(isActive ? page.session.profile.environmentColor ?? Ink.blue : .clear),row([title,close],2,5).height(34)]).bg(isActive ? .white : Ink.tab)
             let menu = TabContextMenu(self,page)
             tab.menu = menu
             title.menu = menu
@@ -272,7 +280,7 @@ final class Console: NSObject, NSWindowDelegate {
     }
     func pageList() {
         let menu = NSMenu()
-        for page in pages { menu.option(page.name + "   ·   " + page.session.profile.name) { [weak self] in self?.activate(page) }.state = current === page ? .on:.off }
+        for page in pages { menu.option(page.name + "   ·   " + page.session.profile.location(page.schema)) { [weak self] in self?.activate(page) }.state = current === page ? .on:.off }
         menu.popUp(positioning:nil,at:NSEvent.mouseLocation,in:nil)
     }
     func add(_ page:Page) { pages.append(page); activate(page) }

@@ -35,6 +35,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
         file.option("保存查询",key:"s"){ c.saveQuery() }
         file.option("另存为 SQL 文件…",key:"s",mods:[.command,.shift]){ c.saveQuery(asFile:true) }
         file.split(); file.option("导入…"){ c.importFile() }; file.option("导出…"){ c.export() }
+        file.split()
+        file.option("保存当前工作区…"){ c.saveWorkspace() }
+        file.option("恢复工作区…"){ c.restoreWorkspace() }
+        file.option("清除工作区快照…"){ c.clearWorkspace() }
         file.split(); file.option("关闭标签页",key:"w"){ if let p = c.current { c.remove(p) } else { c.window.performClose(nil) } }
         let edit = submenu("编辑")
         func native(_ name:String,_ sel:String,_ key:String,_ shift:Bool = false) {
@@ -44,7 +48,11 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
         native("撤销","undo:","z"); native("重做","redo:","z",true)
         edit.split()
         native("剪切","cut:","x"); native("复制","copy:","c"); native("粘贴","paste:","v"); native("全选","selectAll:","a")
-        edit.split(); edit.option("查找…",key:"f"){ c.current?.editor?.findText() }
+        edit.split(); edit.option("查找…",key:"f"){
+            if let editor = c.current?.editor { editor.findText() } else { c.current?.grid.find() }
+        }
+        edit.option("查找当前结果…",key:"f",mods:[.command,.shift]){ c.current?.grid.find() }
+        edit.option("下一个匹配单元格",key:"g"){ c.current?.grid.find(next:true) }
         let view = submenu("视图")
         view.option("显示或隐藏查看面板","sidebar.right",key:"i",mods:[.command,.option]){ c.toggleInspector() }
         view.option("调整连接栏宽度以适应对象名称"){ c.split.fitNames() }
@@ -54,6 +62,16 @@ final class AppDelegate:NSObject,NSApplicationDelegate {
         q.option("停止运行",key:"."){ c.current?.stop() }
         q.option("解释 SQL"){ c.current?.run(false,explain:true) }
         q.option("格式化 SQL",key:"f",mods:[.command,.option]){ c.current?.editor?.formatSQL() }
+        q.split()
+        q.option("补全字段和表名", key:" ", mods:[.control,.option]){ c.current?.editor?.requestCompletion() }
+        let completion = q.option("按 Esc 补全字段与别名") { [weak q] in
+            c.fieldCompletion.toggle()
+            c.pages.forEach { $0.cancelFields() }
+            q?.item(withTitle:"按 Esc 补全字段与别名")?.state = c.fieldCompletion ? .on : .off
+        }
+        completion.state = .on
+        q.option("插入 SQL 片段…"){ c.insertSnippet() }
+        q.option("将选区存为片段…"){ c.saveSelection() }
         q.split(); q.option("历史记录"){ c.showHistory() }
         q.option("刷新",key:"r"){ c.refresh() }
         c.installFavoritesMenu(submenu("收藏夹"))

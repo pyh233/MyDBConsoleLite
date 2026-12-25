@@ -1,10 +1,53 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 
 namespace MyDBConsoleLite;
+
+internal static class ProfileLabels
+{
+    internal static readonly Dictionary<string, string> Colors = new()
+    {
+        ["自动"] = "", ["红色"] = "#B42335", ["橙色"] = "#A4520B", ["绿色"] = "#087450",
+        ["蓝色"] = "#165EBA", ["紫色"] = "#7450B2", ["青色"] = "#06747B"
+    };
+
+    internal static bool Valid(string color) => color.Length == 7 && color[0] == '#' && color.Skip(1).All(char.IsAsciiHexDigit);
+
+    internal static IBrush Color(string? environment, string? value)
+    {
+        if (value != null && Valid(value)) return Brush.Parse(value);
+        return Brush.Parse(Colors[environment?.Trim() switch
+        {
+            "正式" or "生产" => "红色", "测试" or "预发" => "橙色", "开发" => "绿色", _ => "蓝色"
+        }]);
+    }
+
+    internal static string Name(Profile p) =>
+        string.IsNullOrWhiteSpace(p.Environment) ? p.Name : $"[{p.Environment}] {p.Name}";
+
+    internal static string Location(Profile profile, string schema)
+    {
+        string database = profile.Kind == DbKind.SqlServer ? $"  /  {profile.Database}" : "";
+        return $"{Name(profile)}{database}  /  {schema}" + (profile.ReadOnly ? "  ·  只读" : "");
+    }
+
+    internal static void Set(TextBlock target, Profile? profile, string text)
+    {
+        target.Inlines?.Clear();
+        target.Text = "";
+        if (!string.IsNullOrWhiteSpace(profile?.Environment))
+        {
+            target.Inlines!.Add(new Run("● ") { Foreground = Color(profile.Environment, profile.EnvironmentColor) });
+            target.Inlines.Add(new Run(text));
+        }
+        else target.Text = text;
+        ToolTip.SetTip(target, text);
+    }
+}
 
 internal sealed class ConnectionDialog : Window
 {
@@ -14,9 +57,17 @@ internal sealed class ConnectionDialog : Window
     private readonly StackPanel network = new() { Spacing = 10 };
     private readonly StackPanel sqlite = new() { Spacing = 10 };
     private readonly TextBox name = new() { Watermark = "例如 本地开发" };
+    private readonly AutoCompleteBox environment = new()
+    {
+        ItemsSource = new[] { "正式", "测试", "开发" }, Watermark = "例如 正式、测试、开发", MinimumPrefixLength = 0
+    };
+    private readonly AutoCompleteBox color = new()
+    {
+        ItemsSource = ProfileLabels.Colors.Keys, Watermark = "自动", MinimumPrefixLength = 0
+    };
     private readonly ComboBox kind = new()
     {
-        ItemsSource = new[] { "MySQL / MariaDB", "PostgreSQL", "SQLite" },
+        ItemsSource = new[] { "MySQL / MariaDB", "PostgreSQL", "SQLite", "SQL Server" },
         HorizontalAlignment = HorizontalAlignment.Stretch
     };
     private readonly TextBox host = new();
@@ -63,6 +114,23 @@ internal sealed class ConnectionDialog : Window
         readOnly.IsChecked = original.ReadOnly;
 
         fields.Children.Add(Row("连接名称", name));
+        environment.Text = original.Environment;
+        color.Text = ProfileLabels.Colors.FirstOrDefault(p => p.Value == original.EnvironmentColor).Key
+            ?? original.EnvironmentColor;
+        ToolTip.SetTip(environment, "输入环境名称或按向下键选择预设，留空隐藏标记。最多 20 个字符。");
+        ToolTip.SetTip(color, "按向下键选择颜色，也可以输入 #RRGGBB 色值。默认按环境名称匹配。");
+        var marker = new TextBlock { Text = "●", FontSize = 18, VerticalAlignment = VerticalAlignment.Center };
+        void Preview() => marker.Foreground = ProfileLabels.Color(environment.Text, SelectedColor());
+        environment.TextChanged += (_, _) => Preview();
+        color.TextChanged += (_, _) => Preview();
+        Preview();
+        var label = new Grid { ColumnDefinitions = new("*,Auto,112"), ColumnSpacing = 8 };
+        Grid.SetColumn(marker, 1);
+        Grid.SetColumn(color, 2);
+        label.Children.Add(environment);
+        label.Children.Add(marker);
+        label.Children.Add(color);
+        fields.Children.Add(Row("环境标记", label));
         fields.Children.Add(Row("数据库类型", kind));
         var address = new Grid { ColumnDefinitions = new("*,Auto,86"), ColumnSpacing = 10 };
         var portLabel = new TextBlock { Text = "端口", VerticalAlignment = VerticalAlignment.Center };
@@ -104,7 +172,7 @@ internal sealed class ConnectionDialog : Window
 
         kind.SelectionChanged += (_, _) =>
         {
-            port.Text = Kind == DbKind.PostgreSql ? "5432" : "3306";
+            port.Text = Kind switch { DbKind.PostgreSql => "5432", DbKind.SqlServer => "1433", _ => "3306" };
             database.Text = password.Text = "";
             tls.IsChecked = true;
             Configure();
@@ -141,6 +209,12 @@ internal sealed class ConnectionDialog : Window
         Configure();
     }
 
+    private string SelectedColor()
+    {
+        string value = color.Text?.Trim() ?? "";
+        return ProfileLabels.Colors.GetValueOrDefault(value, value);
+    }
+
     private static Grid Row(string title, Control input)
     {
         var row = new Grid { ColumnDefinitions = new("88,*") };
@@ -155,7 +229,13 @@ internal sealed class ConnectionDialog : Window
         sqlite.IsVisible = Kind == DbKind.SQLite;
         network.IsVisible = !sqlite.IsVisible;
         browse.Content = NewFile ? "新建…" : "打开…";
-        database.Watermark = Kind == DbKind.PostgreSql ? "默认为 postgres" : "可选，连接后可选择数据库";
+        database.Watermark = Kind switch
+        {
+            DbKind.PostgreSql => "默认为 postgres", DbKind.SqlServer => "必填，输入目标数据库名称",
+            _ => "可选，连接后可选择数据库"
+        };
+        tls.IsEnabled = Kind != DbKind.SqlServer;
+        if (Kind == DbKind.SqlServer) tls.IsChecked = true;
         readOnly.IsEnabled = test.IsEnabled = !NewFile;
         Hint();
     }
@@ -167,6 +247,9 @@ internal sealed class ConnectionDialog : Window
             : "仅本次使用";
         status.Text = Kind == DbKind.SQLite
             ? NewFile ? "保存并连接时才会创建文件，已有文件不会被覆盖。" : "请选择已有的 SQLite 数据库文件。"
+            : Kind == DbKind.SqlServer
+                ? "需安装 unixODBC 和 Microsoft ODBC Driver 18 for SQL Server。"
+                    + (readOnly.IsChecked == true ? "请同时使用只读账号。" : "")
             : tls.IsChecked != true ? "未强制 TLS，连接可能回退到明文传输。"
             : !remember.IsEnabled ? "未检测到 secret-tool，密码仅本次使用。"
             : remember.IsChecked == true ? "测试连接不会保存密码。请点「保存并连接」。"
@@ -209,6 +292,20 @@ internal sealed class ConnectionDialog : Window
         if (!fields.IsEnabled) return;
         bool file = Kind == DbKind.SQLite;
         bool fresh = NewFile;
+        string label = environment.Text?.Trim() ?? "";
+        string tint = SelectedColor();
+        if (label.Length > 20 || label.Any(char.IsControl))
+        {
+            environment.Focus();
+            status.Text = "请将环境名称限制在 20 个字符以内，并去掉换行等控制字符。";
+            return;
+        }
+        if (tint.Length > 0 && !ProfileLabels.Valid(tint))
+        {
+            color.Focus();
+            status.Text = "请从下拉列表选择颜色，或输入 #RRGGBB 格式的色值。";
+            return;
+        }
         int number = 3306;
         if (!file && (!int.TryParse(port.Text, out number) || number is < 1 or > 65535))
         {
@@ -219,12 +316,19 @@ internal sealed class ConnectionDialog : Window
         var profile = original with
         {
             Kind = Kind, Name = name.Text?.Trim() ?? "", Host = file ? "" : host.Text?.Trim() ?? "",
+            Environment = label, EnvironmentColor = tint,
             Port = number, User = file ? "" : user.Text?.Trim() ?? "",
             Database = file ? filePath.Text ?? "" : database.Text?.Trim() ?? "",
-            Tls = !file && tls.IsChecked == true, SavePassword = !file && remember.IsChecked == true,
+            Tls = Kind == DbKind.SqlServer || !file && tls.IsChecked == true, SavePassword = !file && remember.IsChecked == true,
             ReadOnly = !fresh && readOnly.IsChecked == true
         };
         if (!testing && profile.Name.Length == 0) { name.Focus(); status.Text = "请填写连接名称。"; return; }
+        if (Kind == DbKind.SqlServer && profile.Database.Length == 0)
+        {
+            database.Focus();
+            status.Text = "请填写 SQL Server 的目标数据库名称。";
+            return;
+        }
         if (file && !Path.IsPathFullyQualified(profile.Database))
         {
             filePath.Focus();

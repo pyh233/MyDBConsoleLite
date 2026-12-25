@@ -105,7 +105,7 @@ extension Console {
             }
         }
         var styles: [ExportStyle] = [.spreadsheet, .raw, .json]
-        if let table, !table.view, !snapshot.rows.isEmpty, !binary, !includesPlaceholder,
+        if kind != .sqlServer, let table, !table.view, !snapshot.rows.isEmpty, !binary, !includesPlaceholder,
            snapshot.columns.allSatisfy({ name in fields.contains { $0.name == name } }) {
             styles.append(.inserts)
         }
@@ -162,7 +162,9 @@ extension Console {
             warn("请先打开目标表，切换到「数据」页并等待字段加载完成。", "请选择要导入的数据表")
             return
         }
-        let profile = page.session.profile
+        let original = page.session
+        let profile = original.profile
+        guard profile.kind != .sqlServer else { warn("SQL Server 暂不支持 CSV 写入，请使用 SQL 查询。"); return }
         guard !profile.readOnly else { warn("当前连接为只读模式，不能追加记录。"); return }
         guard page.job == nil else { warn("请等待当前操作完成后再导入。"); return }
         let file = NSOpenPanel()
@@ -178,7 +180,7 @@ extension Console {
             let prepared = Result { try CSVInsert.prepare(url, target: target, kind: profile.kind, fields: fields) }
             DispatchQueue.main.async { [weak self, weak page] in
                 guard let self, let page, self.current === page, page.table == target,
-                      page.job == nil, page.mode.selectedSegment == 0 else { return }
+                      page.session === original, page.fields == fields, page.job == nil, page.mode.selectedSegment == 0 else { return }
                 self.status.stringValue = "就绪"
                 switch prepared {
                 case .failure(let error):
@@ -187,7 +189,7 @@ extension Console {
                     let summary = batch.names.prefix(10).map { String($0.prefix(28)) }.joined(separator: "、")
                         + (batch.names.count > 10 ? " 等 \(batch.names.count) 列" : "")
                     let info = """
-                    连接  \(profile.name)
+                    连接  \(profile.displayName)
                     目标  \(target.schema).\(target.name)
                     文件  \(url.lastPathComponent)
                     字段  \(summary)
@@ -195,8 +197,15 @@ extension Console {
                     未加引号的 \\N 表示 NULL，空字段保留为空字符串。将执行一条 INSERT 语句，沿用当前连接的事务设置。
                     """
                     guard ask("向表中追加 \(batch.count) 行？", info, accept: "追加记录") else { return }
+                    guard self.current === page, page.session === original, page.fields == fields,
+                          page.mode.selectedSegment == 0, self.sessions[profile.id] === original else { return }
                     page.work({ db in
-                        try db.run(batch.statement, limit: 1)
+                        try TableSQL.verifyTarget(db,profile.kind,target)
+                        guard try Catalog.fields(db,profile.kind,target) == fields else {
+                            throw DBError("表结构已变更，请刷新并重新检查 CSV。")
+                        }
+                        try original.ensureRunning()
+                        return try db.run(batch.statement, limit: 1)
                     }) { [weak self, weak page] result in
                         page?.refresh()
                         self?.status.stringValue = "已执行 CSV 导入，影响 \(result.affected) 行"

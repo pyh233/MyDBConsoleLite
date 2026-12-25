@@ -48,7 +48,7 @@ internal sealed class Inspector : UserControl
 
     public async void Reload()
     {
-        current?.Cancel();
+        _ = current?.CancelAsync();
         info.Classes.Set("accent", !showDdl);
         ddl.Classes.Set("accent", showDdl);
         info.IsEnabled = ddl.IsEnabled = refresh.IsEnabled = db != null && obj != null;
@@ -79,7 +79,7 @@ internal sealed class Inspector : UserControl
                 var data = await session.InfoAsync(table, request.Token);
                 request.Token.ThrowIfCancellationRequested();
                 var details = new StackPanel { Margin = new Thickness(14) };
-                details.Children.Add(PageUi.Label($"{session.Profile.Name}  /  {table.Schema}"));
+                details.Children.Add(PageUi.Label(ProfileLabels.Location(session.Profile, table.Schema)));
                 foreach (DataRow row in data.Rows)
                 {
                     var key = PageUi.Label($"{row[0]}");

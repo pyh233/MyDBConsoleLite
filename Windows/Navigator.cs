@@ -78,11 +78,17 @@ internal sealed partial class MainForm
             if (sessions.TryGetValue(t.Id, out var session) && !session.Profile.ReadOnly)
             {
                 Item("新建表…", () => _ = Guard(() => DesignAsync(null)));
-                if (t.Object is { IsView: false }) Item("设计表…", () => _ = Guard(() => DesignAsync(t.Object)));
+                if (t.Object is { IsView: false } table)
+                {
+                    Item("设计表…", () => _ = Guard(() => DesignAsync(table)));
+                    Item("创建索引…", () => _ = Guard(() => CreateIndexAsync(session, table)));
+                }
             }
             if (t.Object != null && sessions.TryGetValue(t.Id, out var db))
             {
-                Item("生成 SELECT", () => AddQuery(db, t.Schema, $"SELECT * FROM {db.Qualified(t.Object)} LIMIT 100;"));
+                Item("生成 SELECT", () => AddQuery(db, t.Schema, db.Profile.Kind == DbKind.SqlServer
+                    ? $"SELECT TOP (100) * FROM {db.Qualified(t.Object)};"
+                    : $"SELECT * FROM {db.Qualified(t.Object)} LIMIT 100;"));
                 Item("查看信息和 DDL", () => { if (area.Panel2Collapsed) ToggleInspector(); });
             }
             if (t.Query != null) Item("删除已保存的查询…", () => DeleteQuery(t));
@@ -148,7 +154,7 @@ internal sealed partial class MainForm
         {
             var schemas = await db.SchemasAsync(closing.Token);
             if (sessions.GetValueOrDefault(p.Id) != db || closing.IsCancellationRequested) return;
-            root.ForeColor = PageStyle.Green;
+            root.ForeColor = PageStyle.Tint(p, PageStyle.Green);
             ResetRoot(root, p.Id);
             foreach (string schema in schemas)
             {
@@ -193,7 +199,7 @@ internal sealed partial class MainForm
             if (root.Nodes.Count == 0 && sessions.GetValueOrDefault(p.Id) == db)
             {
                 sessions.Remove(p.Id);
-                root.ForeColor = PageStyle.Muted;
+                root.ForeColor = PageStyle.Tint(db.Profile, PageStyle.Muted);
                 await db.DisposeAsync();
             }
             throw;
@@ -283,7 +289,7 @@ internal sealed partial class MainForm
             if (closing.IsCancellationRequested) return;
             store.Save(next);
             root ??= Root(next.Profile.Id, next.Profile.Name);
-            root.Text = next.Profile.Name;
+            root.Text = PageStyle.Label(next.Profile);
             sessions.Add(next.Profile.Id, db);
             await ReadSchemasAsync(root, db);
         }
@@ -306,7 +312,7 @@ internal sealed partial class MainForm
         foreach (var page in pages) RemovePage(page);
         sessions.Remove(t.Id);
         ResetRoot(root, t.Id);
-        root.ForeColor = PageStyle.Muted;
+        root.ForeColor = PageStyle.Tint(db.Profile, PageStyle.Muted);
         if (current?.Id == t.Id) FocusTarget(null);
         await db.DisposeAsync();
         return true;

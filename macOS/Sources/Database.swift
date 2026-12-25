@@ -28,9 +28,10 @@ protocol SQLConnection: AnyObject {
 }
 
 enum DBKind: String, Codable, CaseIterable {
-    case mysql = "MySQL / MariaDB", postgres = "PostgreSQL", sqlite = "SQLite"
-    var port: Int { self == .postgres ? 5432 : 3306 }
+    case mysql = "MySQL / MariaDB", postgres = "PostgreSQL", sqlite = "SQLite", sqlServer = "SQL Server"
+    var port: Int { self == .sqlServer ? 1433 : (self == .postgres ? 5432 : 3306) }
     func id(_ value: String) -> String {
+        if self == .sqlServer { return "[" + value.replacingOccurrences(of: "]", with: "]]") + "]" }
         let q = self == .mysql ? "`" : "\""
         return q + value.replacingOccurrences(of: q, with: q + q) + q
     }
@@ -40,7 +41,10 @@ enum DBKind: String, Codable, CaseIterable {
             return "CONVERT(X'" + Data(value.utf8).hex + "' USING utf8mb4)"
         }
         if self == .sqlite && value.contains("\0") { return "CAST(X'\(Data(value.utf8).hex)' AS TEXT)" }
-        return "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+        if self == .sqlServer && value.utf8.contains(0) {
+            return "CONVERT(nvarchar(max), 0x" + Data(value.utf16.flatMap { [UInt8(truncatingIfNeeded: $0), UInt8($0 >> 8)] }).hex + ")"
+        }
+        return (self == .sqlServer ? "N'" : "'") + value.replacingOccurrences(of: "'", with: "''") + "'"
     }
 }
 extension Data {
@@ -63,11 +67,13 @@ struct Profile: Codable {
     var ssl = false
     var readOnly = false
     var savePassword = false
+    var environment: String?
     var detail: String { kind == .sqlite ? database : "\(user)@\(host):\(port)" }
     func open(_ password: String) throws -> SQLConnection {
         switch kind {
         case .mysql: return try MySQLConnection(self, password: password)
         case .postgres: return try PostgresConnection(self, password: password)
+        case .sqlServer: return try SQLServerConnection(self, password: password)
         case .sqlite: return try SQLiteConnection(self)
         }
     }
@@ -215,9 +221,9 @@ final class Session {
         }
         return token
     }
-    func cancel(_ token: UUID) {
+    func cancel(_ token: UUID, interrupt: Bool = true) {
         lock.lock()
-        if pending.remove(token) != nil && current == token { connection?.interrupt() }
+        if pending.remove(token) != nil && interrupt && current == token { connection?.interrupt() }
         lock.unlock()
     }
     func ensureRunning() throws {
@@ -249,6 +255,8 @@ struct Field: Equatable {
     let defaultValue: String?
     let extra: String
     var comment: String = ""
+    var charset: String?
+    var collation: String?
     var binary: Bool { ["BINARY","BLOB","BYTEA","GEOMETRY","BIT("].contains { type.uppercased().contains($0) } }
     var generated: Bool { extra.lowercased().contains("generated") && !extra.lowercased().contains("default_generated") }
 }
@@ -263,6 +271,7 @@ struct Relation: Equatable {
     var createdAt: String?
     var updatedAt: String?
     var collation: String?
+    var charset: String?
     static func byteSize(_ dataLength:Int64) -> String {
         var size = Double(dataLength)
         var unit = 0
@@ -280,10 +289,12 @@ enum Catalog {
     static func namespaces(_ db: SQLConnection, _ p: Profile) throws -> [String] {
         switch p.kind {
         case .sqlite: return ["main"]
+        case .sqlServer:
+            return try db.run(SQLServerCatalog.schemas, limit: 10000).rows.compactMap { $0.first ?? nil }
         case .mysql, .postgres:
             let sql = p.kind == .mysql ? "SHOW DATABASES" :
                 "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp%' ORDER BY schema_name <> 'public', schema_name"
-            return try db.run(sql, limit: 10000).rows.compactMap { $0[0] }.sorted { a,b in
+            return try db.run(sql, limit: 10000).rows.compactMap { $0.first ?? nil }.sorted { a,b in
                 let sys = ["information_schema","performance_schema","sys","mysql","pg_catalog"]
                 func rank(_ n:String) -> Int { n == (p.kind == .postgres ? "public" : p.database) ? -1 : (sys.contains(n) ? 1 : 0) }
                 return rank(a) == rank(b) ? a < b : rank(a) < rank(b)
@@ -291,7 +302,8 @@ enum Catalog {
         }
     }
     static func use(_ db: SQLConnection, _ k: DBKind, _ schema: String) throws {
-        guard !schema.isEmpty && k != .sqlite else { return }
+        // SQL Server uses [schema].[object] in the database chosen at login.
+        guard !schema.isEmpty && (k == .mysql || k == .postgres) else { return }
         _ = try db.run(k == .mysql ? "USE " + k.id(schema) : "SET search_path TO " + k.id(schema), limit: 1)
     }
     static func relations(_ db: SQLConnection, _ k: DBKind, _ schema: String) throws -> [Relation] {
@@ -301,10 +313,13 @@ enum Catalog {
             sql = "SELECT name,type,NULL FROM main.sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY 1"
         case .mysql:
             sql = """
-            SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH,
-                   ENGINE, CREATE_TIME, UPDATE_TIME, TABLE_COLLATION
-            FROM information_schema.tables WHERE TABLE_SCHEMA=\(k.literal(schema)) ORDER BY TABLE_NAME
+            SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_COMMENT, t.TABLE_ROWS, t.DATA_LENGTH,
+                   t.ENGINE, t.CREATE_TIME, t.UPDATE_TIME, t.TABLE_COLLATION, c.CHARACTER_SET_NAME
+            FROM information_schema.tables t
+            LEFT JOIN information_schema.collations c ON c.COLLATION_NAME=t.TABLE_COLLATION
+            WHERE t.TABLE_SCHEMA=\(k.literal(schema)) ORDER BY t.TABLE_NAME
             """
+        case .sqlServer: sql = SQLServerCatalog.relations(schema)
         case .postgres:
             sql = """
             SELECT t.table_name, t.table_type, pg_catalog.obj_description(c.oid, 'pg_class'),
@@ -317,20 +332,23 @@ enum Catalog {
             """
         }
         return try db.run(sql, limit: 50000).rows.compactMap { row in
-            guard let name = row[0] else { return nil }
+            guard row.count >= 3, let name = row[0], !name.isEmpty else { return nil }
             let view = row[1]?.uppercased().contains("VIEW") ?? false
             // MySQL uses the literal VIEW as a placeholder in TABLE_COMMENT.
             let comment = k == .mysql && view && row[2] == "VIEW" ? "" : (row[2] ?? "")
             var relation = Relation(schema: schema, name: name, view: view, comment: comment)
-            if !view && k != .sqlite {
+            if !view && k != .sqlite && row.count >= 6 {
                 relation.estimatedRows = row[3].flatMap(Int64.init)
                 relation.dataLength = row[4].flatMap(Int64.init)
                 relation.engine = row[5]
-                if k == .mysql {
-                    relation.createdAt = row[6]
-                    relation.updatedAt = row[7]
-                    relation.collation = row[8]
-                }
+            }
+            if (k == .mysql || k == .sqlServer) && row.count >= 8 {
+                relation.createdAt = row[6]
+                relation.updatedAt = row[7]
+            }
+            if k == .mysql {
+                if row.count >= 9 { relation.collation = row[8] }
+                if row.count >= 10 { relation.charset = row[9] }
             }
             return relation
         }
@@ -346,11 +364,13 @@ enum Catalog {
             """
         case .mysql:
             sql = """
-            SELECT COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT
+            SELECT COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT,
+                   CHARACTER_SET_NAME, COLLATION_NAME
             FROM information_schema.columns
             WHERE TABLE_SCHEMA=\(k.literal(table.schema)) AND TABLE_NAME=\(k.literal(table.name))
             ORDER BY ORDINAL_POSITION
             """
+        case .sqlServer: sql = SQLServerCatalog.fields(table)
         case .postgres:
             sql = """
             SELECT c.column_name, c.udt_name, CASE WHEN EXISTS (
@@ -362,11 +382,13 @@ enum Catalog {
             FROM information_schema.columns c WHERE c.table_schema=\(k.literal(table.schema)) AND c.table_name=\(k.literal(table.name)) ORDER BY c.ordinal_position
             """
         }
-        return try db.run(sql, limit: 5000).rows.map { row in
-            Field(name: row[0] ?? "", type: row[1] ?? "",
+        return try db.run(sql, limit: 5000).rows.compactMap { row in
+            guard row.count >= 7, let name = row[0], !name.isEmpty else { return nil }
+            return Field(name: name, type: row[1] ?? "",
                   pk: k == .sqlite ? (Int(row[2] ?? "") ?? 0) > 0 : row[2] == "PRI",
                   nullable: row[3] == (k == .sqlite ? "0" : "YES"),
-                  defaultValue: row[4], extra: row[5] ?? "", comment: row[6] ?? "")
+                  defaultValue: row[4], extra: row[5] ?? "", comment: row[6] ?? "",
+                  charset: row.count > 7 ? row[7] : nil, collation: row.count > 8 ? row[8] : nil)
         }
     }
     static func tableInfo(_ db: SQLConnection, _ k: DBKind, _ t: Relation) throws -> [(String, String)] {
@@ -383,13 +405,16 @@ enum Catalog {
             } else {
                 sql = """
                 SELECT TABLE_ROWS AS "行数（估算）", DATA_LENGTH AS "数据长度", ENGINE AS "引擎",
-                       CREATE_TIME AS "创建时间", UPDATE_TIME AS "更新时间", TABLE_COLLATION AS "排序规则",
+                       CREATE_TIME AS "创建时间", UPDATE_TIME AS "更新时间", c.CHARACTER_SET_NAME AS "字符集", t.TABLE_COLLATION AS "排序规则",
                        ROW_FORMAT AS "行格式", AVG_ROW_LENGTH AS "平均行长度", MAX_DATA_LENGTH AS "最大数据长度",
                        INDEX_LENGTH AS "索引长度", CHECK_TIME AS "检查时间", AUTO_INCREMENT AS "自动递增值",
                        DATA_FREE AS "可用空间", CREATE_OPTIONS AS "创建选项", TABLE_COMMENT AS "注释"
-                FROM information_schema.tables WHERE \(filter)
+                FROM information_schema.tables t
+                LEFT JOIN information_schema.collations c ON c.COLLATION_NAME=t.TABLE_COLLATION
+                WHERE \(filter)
                 """
             }
+        case .sqlServer: sql = SQLServerCatalog.info(t)
         case .postgres:
             // reltuples is -1 before the first statistics collection. Partitioned parents have no local data.
             let storage = t.view ? "" : """
@@ -436,6 +461,7 @@ enum Catalog {
         let sql: String
         switch k {
         case .mysql: sql = "SHOW INDEX FROM " + t.ref(k)
+        case .sqlServer: sql = SQLServerCatalog.indexes(t)
         case .sqlite: sql = "SELECT name AS 索引名, sql AS 定义 FROM main.sqlite_schema WHERE type='index' AND tbl_name=\(k.literal(t.name))"
         case .postgres: sql = "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname=\(k.literal(t.schema)) AND tablename=\(k.literal(t.name))"
         }
@@ -443,6 +469,7 @@ enum Catalog {
     }
     static func ddl(_ db: SQLConnection, _ k: DBKind, _ t: Relation) throws -> String {
         switch k {
+        case .sqlServer: return try SQLServerCatalog.ddl(db, t)
         case .mysql:
             let command = t.view ? "SHOW CREATE VIEW " : "SHOW CREATE TABLE "
             return try db.run(command + t.ref(k), limit: 1).rows.first?[1] ?? ""

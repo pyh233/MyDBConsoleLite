@@ -5,6 +5,7 @@ namespace MyDBConsoleLite;
 
 internal sealed class DesignField
 {
+    public string? Collation { get; init; }
     public string? OriginalName { get; init; }
     public string Name { get; set; } = "";
     public string Type { get; set; } = "VARCHAR(255)";
@@ -27,6 +28,7 @@ internal sealed class DesignField
             return new DesignField
             {
                 Name = (string)row[0], OriginalName = (string)row[0], Type = $"{row[1]}",
+                Collation = columns.Columns.Contains("排序规则") ? row["排序规则"] as string : null,
                 Comment = $"{row[2]}", Primary = $"{row[3]}" is "是" or "PRI", Unique = row[3] is "UNI",
                 Nullable = $"{row[4]}" is "是" or "YES", DefaultValue = row[5] as string,
                 Auto = extra.Contains("AUTO_INCREMENT") || extra == "IDENTITY",
@@ -50,7 +52,7 @@ internal sealed partial class DbSession
         var fields = table == null ? new List<DesignField>() : await FieldsAsync(table, ct).ConfigureAwait(false);
         var options = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         string[] engines = [];
-        string ddl = "";
+        string ddl = "", engine = "", charsetName = "", collation = "";
         if (Profile.Kind == DbKind.MySql)
         {
             var supported = await CatalogAsync("SHOW ENGINES", ct).ConfigureAwait(false);
@@ -64,9 +66,22 @@ internal sealed partial class DbSession
                 if (!options.TryGetValue(charset, out var values)) options[charset] = values = [];
                 values.Add(name);
             }
-            if (table != null) ddl = await DdlAsync(table, ct).ConfigureAwait(false);
+            if (table != null)
+            {
+                ddl = await DdlAsync(table, ct).ConfigureAwait(false);
+                var settings = await MetadataAsync(table, """
+                    SELECT ENGINE, TABLE_COLLATION, TABLE_COMMENT FROM information_schema.tables
+                    WHERE TABLE_SCHEMA=@schema AND TABLE_NAME=@name
+                    """, ct).ConfigureAwait(false);
+                if (settings.Rows.Count != 1) throw new InvalidOperationException("表已更改，请刷新后重试。");
+                var values = settings.Rows[0];
+                engine = values[0] as string ?? "";
+                collation = values[1] as string ?? "";
+                charsetName = options.FirstOrDefault(pair => pair.Value.Contains(collation)).Key ?? "";
+                table = table with { Comment = values[2] as string ?? "" };
+            }
         }
-        return new Designer(Profile.Kind, schema, table, fields, engines, options, ddl);
+        return new Designer(Profile.Kind, schema, table, fields, engines, options, ddl, engine, charsetName, collation);
     }
 }
 
@@ -78,6 +93,9 @@ internal sealed class Designer
     private readonly Dictionary<string, DesignField> originals;
     private readonly Dictionary<string, List<string>> options;
     private readonly string ddl;
+    private readonly string originalEngine, originalCharset, originalCollation;
+    public bool Unlogged { get; set; }
+    public bool Strict { get; set; }
 
     public string Name { get; set; }
     public string Comment { get; set; }
@@ -91,14 +109,23 @@ internal sealed class Designer
         ? values.Order().ToArray() : [];
 
     internal Designer(DbKind kind, string schema, DbObject? table, List<DesignField> fields,
-        string[] engines, Dictionary<string, List<string>> options, string ddl)
+        string[] engines, Dictionary<string, List<string>> options, string ddl,
+        string engine = "", string charset = "", string collation = "")
     {
         this.kind = kind;
         this.schema = schema;
         this.table = table;
         this.options = options;
         this.ddl = ddl;
-        Engines = engines;
+        Engine = originalEngine = engine;
+        Charset = originalCharset = charset;
+        Collation = originalCollation = collation;
+        // Keep the original engine visible even when a plugin is no longer listed
+        // by SHOW ENGINES. Never rebuild a table just to reselect that value.
+        Engines = kind == DbKind.MySql && table != null
+            ? engines.Where(value => !RiskyEngine(value)).Concat(engine.Length == 0 ? [] : new[] { engine })
+                .Distinct(StringComparer.Ordinal).Order().ToArray()
+            : engines;
         Name = table?.Name ?? "";
         Comment = table?.Comment ?? "";
         originals = fields.ToDictionary(f => f.Name, f => f.Copy());
@@ -117,9 +144,13 @@ internal sealed class Designer
         return Transfer.Literal(kind, value);
     }
 
-    private static string CheckedType(string type)
+    private string CheckedType(string type)
     {
         type = type.Trim();
+        if (Strict && type.ToUpperInvariant() is not ("INT" or "INTEGER" or "REAL" or "TEXT" or "BLOB" or "ANY"))
+            throw new ArgumentException("SQLite STRICT 表只支持 INT、INTEGER、REAL、TEXT、BLOB、ANY 类型。");
+        if (kind == DbKind.SqlServer && Regex.IsMatch(type, @"\A(?:nvarchar|varchar|varbinary)\(max\)\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return type;
         const string pattern = @"\A(?:[A-Z][A-Z0-9_]*|DOUBLE +PRECISION|CHARACTER +VARYING)(?: *\( *\d+ *(?:, *\d+ *)?\))?(?: +(?:UNSIGNED|SIGNED|WITH(?:OUT)? +TIME +ZONE))?(?: +ZEROFILL)?(?:\[\])*\z";
         if (type.Length > 120 || !Regex.IsMatch(type, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
             throw new ArgumentException("请填写有效的类型，例如 VARCHAR(255) 或 DECIMAL(12,2)。");
@@ -139,6 +170,9 @@ internal sealed class Designer
                 throw new ArgumentException("自增字段须为第一个整数主键，且不能设置默认值。");
             definition += kind switch
             {
+                DbKind.SqlServer when type.ToUpperInvariant() is "INT" or "INTEGER" or "BIGINT" or "SMALLINT" or "TINYINT" =>
+                    " IDENTITY(1,1)",
+                DbKind.SqlServer => throw new ArgumentException("SQL Server 自增字段请选择整数类型。"),
                 DbKind.PostgreSql => " GENERATED BY DEFAULT AS IDENTITY",
                 DbKind.SQLite when type.Equals("INTEGER", StringComparison.OrdinalIgnoreCase) && Fields.Count(f => f.Primary) == 1 =>
                     " PRIMARY KEY AUTOINCREMENT",
@@ -158,6 +192,10 @@ internal sealed class Designer
         return definition;
     }
 
+    private static bool RiskyEngine(string engine) => engine.ToUpperInvariant() is
+        "BLACKHOLE" or "MEMORY" or "HEAP" or "MRG_MYISAM" or "MERGE" or "FEDERATED" or
+        "FEDERATEDX" or "CONNECT" or "SPIDER" or "SEQUENCE";
+
     private string TableOptions()
     {
         if (kind != DbKind.MySql) return "";
@@ -168,9 +206,18 @@ internal sealed class Designer
                 throw new ArgumentException("请选择服务器支持的引擎、字符集与匹配的排序规则。");
             return clause + value;
         }
-        var result = Option(" ENGINE=", Engine, Engines)
-            + Option(" DEFAULT CHARSET=", Charset, Charsets)
-            + Option(" COLLATE=", Collation, Collations(Charset));
+        // DEFAULT changes future columns only. Omit unchanged options to avoid an
+        // unnecessary table rebuild when the user edits a comment or field.
+        bool changeEngine = Engine.Length > 0 && !Engine.Equals(originalEngine, StringComparison.OrdinalIgnoreCase);
+        if (table != null && changeEngine && RiskyEngine(Engine))
+            throw new ArgumentException("此引擎可能丢弃、清空或转移现有数据，设计器不允许将已有表改为该引擎。");
+        string result = changeEngine ? Option(" ENGINE=", Engine, Engines) : "";
+        if (Charset != originalCharset || Collation != originalCollation)
+        {
+            if (Charset.Length != 0 && (Charset != originalCharset || Collation.Length != 0))
+                result += Option(" DEFAULT CHARSET=", Charset, Charsets);
+            result += Option(" COLLATE=", Collation, Collations(Charset));
+        }
         if (Comment != (table?.Comment ?? "")) result += " COMMENT=" + Literal(Comment);
         return result;
     }
@@ -210,6 +257,11 @@ internal sealed class Designer
     {
         if (Fields.Count == 0 || string.IsNullOrWhiteSpace(Name)) throw new ArgumentException("请填写表名并保留至少一个字段。");
         if (table != null && Name != table.Name) throw new ArgumentException("更改表名请使用 SQL 编辑器。");
+        if (Strict && (kind != DbKind.SQLite || table != null) ||
+            Unlogged && (kind != DbKind.PostgreSql || table != null))
+            throw new ArgumentException("此建表选项不适用于当前数据库或已有表。");
+        if (kind == DbKind.SqlServer && Comment != (table?.Comment ?? ""))
+            throw new ArgumentException("SQL Server 表注释请使用扩展属性。");
         var comparer = kind == DbKind.PostgreSql ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
         var names = new HashSet<string>(comparer);
         var kept = new HashSet<string>();
@@ -230,7 +282,11 @@ internal sealed class Designer
             string column = Id(field.Name);
             DesignField? before = null;
             if (field.OriginalName == null)
-                changes.Add((table == null ? "" : "ADD COLUMN ") + NewColumn(field));
+            {
+                if (kind == DbKind.SqlServer && field.Comment != "")
+                    throw new ArgumentException("SQL Server 字段注释请使用扩展属性。");
+                changes.Add((table == null ? "" : kind == DbKind.SqlServer ? "ADD " : "ADD COLUMN ") + NewColumn(field));
+            }
             else
             {
                 if (!kept.Add(field.OriginalName) || !originals.TryGetValue(field.OriginalName, out before))
@@ -245,6 +301,18 @@ internal sealed class Designer
                 if (kind == DbKind.MySql)
                 {
                     if (type || nullable || rename || comment) changes.Add(MySqlChange(before, field));
+                }
+                else if (kind == DbKind.SqlServer)
+                {
+                    if (rename || comment || field.Auto && (type || nullable))
+                        throw new ArgumentException("SQL Server 字段改名、扩展属性和自增列请在 SQL 编辑器中修改。");
+                    if (type || nullable)
+                    {
+                        string colType = CheckedType(field.Type);
+                        string collate = before.Collation != null && Regex.IsMatch(colType, @"^(?:n?varchar|n?char)\b",
+                            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ? " COLLATE " + Id(before.Collation) : "";
+                        changes.Add($"ALTER COLUMN {column} {colType}{collate}" + (field.Nullable ? " NULL" : " NOT NULL"));
+                    }
                 }
                 else
                 {
@@ -267,7 +335,9 @@ internal sealed class Designer
         {
             var keys = Fields.Where(f => f.Primary && !(kind == DbKind.SQLite && f.Auto)).Select(f => Id(f.Name)).ToArray();
             if (keys.Length > 0) changes.Add("PRIMARY KEY (" + string.Join(", ", keys) + ")");
-            statements.Add($"CREATE TABLE {target} (\n  {string.Join(",\n  ", changes)}\n){options};");
+            if (Strict) options = " STRICT";
+            string create = Unlogged ? "CREATE UNLOGGED TABLE" : "CREATE TABLE";
+            statements.Add($"{create} {target} (\n  {string.Join(",\n  ", changes)}\n){options};");
         }
         else
         {

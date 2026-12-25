@@ -13,8 +13,14 @@ extension Console {
         if node.kind == .server, k != .sqlite {
             let title = k == .mysql ? "新建数据库" : "新建模式"
             menu.option(title + "…","cylinder.split.1x2") { [weak self] in
+                if k == .mysql {
+                    if let sql = TableDesigner.mysqlOptions(s, schema: "") {
+                        self?.previewChange(s, schema: node.children.first?.title ?? "", title: title, sql: sql)
+                    }
+                    return
+                }
                 guard let name = prompt(title,"将创建一条可编辑的 SQL，运行后刷新连接树。")?.trimmingCharacters(in:.whitespacesAndNewlines), !name.isEmpty else { return }
-                let sql = k == .mysql ? "CREATE DATABASE " + k.id(name) + " CHARACTER SET utf8mb4;" : "CREATE SCHEMA " + k.id(name) + ";"
+                let sql = "CREATE SCHEMA " + k.id(name) + ";"
                 self?.previewChange(s,schema:node.children.first?.title ?? "",title:title,sql:sql)
             }
         }
@@ -23,8 +29,15 @@ extension Console {
         let parent = NSMenuItem(title:"修改表结构",action:nil,keyEquivalent:"")
         parent.submenu = sub; menu.addItem(parent)
         let target = t.ref(k)
+        if k == .mysql {
+            sub.option("修改引擎与字符集…", "gearshape") { [weak self] in self?.alterTableOptions(s,t) }
+        }
         sub.option("重命名表…","pencil") { [weak self] in
             guard let name = prompt("重命名表","原表名  " + t.name,t.name)?.trimmingCharacters(in:.whitespacesAndNewlines), !name.isEmpty, name != t.name else { return }
+            if k == .sqlServer {
+                self?.previewChange(s, schema:t.schema, title:"重命名表", sql:"EXEC sys.sp_rename " + k.literal(target) + ", " + k.literal(name) + ", 'OBJECT';")
+                return
+            }
             let newName = k == .mysql ? k.id(t.schema) + "." + k.id(name) : k.id(name)
             self?.previewChange(s,schema:t.schema,title:"重命名表",sql:"ALTER TABLE " + target + " RENAME TO " + newName + ";")
         }
@@ -33,6 +46,11 @@ extension Console {
         sub.option("生成删除表语句","trash") { [weak self] in
             self?.previewChange(s,schema:t.schema,title:"删除表",sql:"DROP TABLE " + target + ";")
         }
+    }
+    func alterTableOptions(_ session: Session, _ table: Relation) {
+        guard !table.view, sessions[session.profile.id] === session,
+              let sql = TableDesigner.mysqlOptions(session, schema: table.schema, table: table) else { return }
+        previewChange(session, schema: table.schema, title: "表选项 · " + table.name, sql: sql)
     }
     func createIndex(_ s:Session, _ t:Relation) {
         guard !s.profile.readOnly else { return }

@@ -150,7 +150,7 @@ internal sealed partial class MainWindow
         var host = new TabControl { Background = Brushes.White };
         var window = new Window
         {
-            Title = $"{doc.Title}  ·  {session.Profile.Name} / {doc.Schema}",
+            Title = $"{doc.Title}  ·  {ProfileLabels.Location(session.Profile, doc.Schema)}",
             Width = Math.Max(760, tabs.Bounds.Width), Height = Math.Max(520, tabs.Bounds.Height + 50),
             MinWidth = 570, MinHeight = 360, Icon = Icon,
             WindowStartupLocation = WindowStartupLocation.CenterScreen
@@ -163,7 +163,9 @@ internal sealed partial class MainWindow
             buttons.Add(Action("保存", "保存到本地查询  Ctrl+S", () => SaveAsync(false, tab)));
             buttons.Add(Action("另存为", "保存为 SQL 文件  Ctrl+Shift+S", () => SaveAsync(true, tab)));
         }
-        var bar = PageUi.Bar(PageUi.Label($"{session.Profile.Name}  /  {doc.Schema}"), buttons.ToArray());
+        var context = PageUi.Label();
+        ProfileLabels.Set(context, session.Profile, ProfileLabels.Location(session.Profile, doc.Schema));
+        var bar = PageUi.Bar(context, buttons.ToArray());
         window.Content = PageUi.Rows("Auto,*", bar, host);
         window.KeyDown += (_, e) =>
         {

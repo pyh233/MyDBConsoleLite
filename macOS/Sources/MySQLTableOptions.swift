@@ -23,30 +23,45 @@ struct MySQLTableOptions {
         return value
     }
 
-    static func load(_ db: SQLConnection, schema: String) -> Self {
+    static func load(_ db: SQLConnection, schema: String, current: Relation? = nil, databaseOnly: Bool = false) -> Self {
         var options = Self()
         // Read independently so lack of access to one list does not disable the other controls.
         do {
-            let result = try db.run("SHOW ENGINES", limit: 512)
+            let result = databaseOnly ? QueryResult() : try db.run("SHOW ENGINES", limit: 512)
             for row in result.rows {
                 guard row.count >= 2, let engine = token(row[0]), engine.uppercased() != "PERFORMANCE_SCHEMA",
                       let support = row[1]?.uppercased(), ["YES", "DEFAULT"].contains(support) else { continue }
-                if support == "DEFAULT" { options.defaultEngine = engine }
+                if current != nil && ["BLACKHOLE","MEMORY","HEAP","MRG_MYISAM","MERGE",
+                                      "FEDERATED","FEDERATEDX","CONNECT","SPIDER","SEQUENCE"].contains(engine.uppercased()) { continue }
+                if support == "DEFAULT" && current == nil { options.defaultEngine = engine }
                 options.engines.append(engine)
             }
             options.engines.sort()
-            if options.engines.isEmpty { throw DBError("未返回可用的存储引擎。") }
+            if !databaseOnly && options.engines.isEmpty { throw DBError("未返回可用的存储引擎。") }
         } catch { options.errors.append("引擎：" + error.localizedDescription) }
 
         do {
-            let sql = """
-            SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
-            FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=\(DBKind.mysql.literal(schema))
-            """
-            guard let row = try db.run(sql, limit: 1).rows.first, row.count == 2,
+            let sql: String
+            if let current {
+                sql = """
+                SELECT c.CHARACTER_SET_NAME, t.TABLE_COLLATION, t.ENGINE
+                FROM information_schema.TABLES t LEFT JOIN information_schema.COLLATIONS c
+                  ON c.COLLATION_NAME=t.TABLE_COLLATION
+                WHERE t.TABLE_SCHEMA=\(DBKind.mysql.literal(current.schema)) AND t.TABLE_NAME=\(DBKind.mysql.literal(current.name))
+                """
+            } else if databaseOnly {
+                sql = "SELECT @@character_set_server, @@collation_server"
+            } else {
+                sql = """
+                SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
+                FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=\(DBKind.mysql.literal(schema))
+                """
+            }
+            guard let row = try db.run(sql, limit: 1).rows.first, row.count >= 2,
                   let charset = token(row[0]), let collation = token(row[1]) else {
                 throw DBError("未返回数据库默认字符集和排序规则。")
             }
+            if current != nil, row.count == 3 { options.defaultEngine = token(row[2]) }
             options.databaseCharset = charset
             options.databaseCollation = collation
         } catch { options.errors.append("数据库默认值：" + error.localizedDescription) }

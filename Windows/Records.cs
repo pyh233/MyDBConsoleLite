@@ -19,8 +19,24 @@ internal sealed partial class TablePage
     private ToolStrip RecordTools()
     {
         filter.TextBox.PlaceholderText = "WHERE 条件，回车筛选";
+        filter.TextBox.MaxLength = 8192;
+        grid.CellMouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right || e.ColumnIndex < 0 || e.RowIndex < 0 || tab != Tab.Data ||
+                loading != null || IsExporting) return;
+            grid.CurrentCell = grid[e.ColumnIndex, e.RowIndex];
+            ShowFilterMenu(grid.PointToClient(Cursor.Position));
+        };
+        grid.KeyDown += (_, e) =>
+        {
+            if (e.KeyData is not (Keys.Apps or (Keys.Shift | Keys.F10)) || grid.CurrentCell is not { } cell ||
+                tab != Tab.Data || loading != null || IsExporting) return;
+            e.SuppressKeyPress = true;
+            var bounds = grid.GetCellDisplayRectangle(cell.ColumnIndex, cell.RowIndex, true);
+            ShowFilterMenu(new Point(bounds.Left, bounds.Bottom));
+        };
         var tools = PageStyle.Bar(filter, apply, clear);
-        if (!obj.IsView && !session.Profile.ReadOnly)
+        if (!obj.IsView && !session.Profile.ReadOnly && session.Profile.Kind != DbKind.SqlServer)
             tools.Items.AddRange(new ToolStripItem[] { new ToolStripSeparator(), insert, edit, duplicate, delete, import });
         filter.KeyDown += (_, e) =>
         {
@@ -45,11 +61,40 @@ internal sealed partial class TablePage
         return tools;
     }
 
+    private void ShowFilterMenu(Point location)
+    {
+        if (SelectedRow is not { } row || grid.CurrentCell?.OwningColumn is not { } column ||
+            row.Table.Columns[column.DataPropertyName] is not { } field) return;
+        var menu = new ContextMenuStrip();
+        menu.Closed += (_, _) => menu.Dispose();
+        menu.Items.Add("追加匹配条件", null, (_, _) => Append(false));
+        menu.Items.Add("追加排除条件", null, (_, _) => Append(true));
+        menu.Show(grid, location);
+
+        void Append(bool exclude)
+        {
+            if (IsDisposed || tab != Tab.Data || loading != null || IsExporting ||
+                grid.DataSource != row.Table || !apply.Enabled) return;
+            try
+            {
+                filter.Text = CellFilter.Append(session.Profile.Kind, row, field.Ordinal, exclude, filter.Text, fields);
+                filter.TextBox.Select(filter.Text.Length, 0);
+                filter.Focus();
+                SetStatus("已追加条件，按回车应用。");
+            }
+            catch (ArgumentException error) { SetStatus(error.Message, true); }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+            {
+                SetStatus("筛选条件过于复杂，请改用 SQL 查询。", true);
+            }
+        }
+    }
+
     private void UpdateRecordButtons()
     {
         if (filter.Owner != null) filter.Owner.Visible = tab == Tab.Data;
         filter.Enabled = apply.Enabled = clear.Enabled = tab == Tab.Data && loading == null;
-        insert.Enabled = import.Enabled = !obj.IsView && !session.Profile.ReadOnly && tab == Tab.Data && CurrentGrid != null;
+        insert.Enabled = import.Enabled = !obj.IsView && !session.Profile.ReadOnly && session.Profile.Kind != DbKind.SqlServer && tab == Tab.Data && CurrentGrid != null;
         duplicate.Enabled = insert.Enabled && grid.SelectedRows.Count <= 1 &&
             grid.GetCellCount(DataGridViewElementStates.Selected) > 0 && SelectedRow is { } row && !DbSession.RowOmitted(row);
         edit.Enabled = delete.Enabled = duplicate.Enabled && fields?.AsEnumerable().Any(row => row[3] is "PRI" or "是") == true;
@@ -57,7 +102,7 @@ internal sealed partial class TablePage
 
     private async Task WriteAsync(ToolStripButton action)
     {
-        if (loading != null || IsExporting || !action.Enabled || session.Profile.ReadOnly || obj.IsView || tab != Tab.Data) return;
+        if (loading != null || IsExporting || !action.Enabled || session.Profile.ReadOnly || session.Profile.Kind == DbKind.SqlServer || obj.IsView || tab != Tab.Data) return;
         var selected = action == insert || action == import ? null : SelectedRow;
         if (selected == null && action != insert && action != import) return;
         using var source = new CancellationTokenSource();
@@ -65,7 +110,7 @@ internal sealed partial class TablePage
         IsWriting = true;
         UpdateButtons();
         var token = source.Token;
-        string target = $"{session.Profile.Name}  /  {obj.Schema}  /  {obj.Name}";
+        string target = $"{PageStyle.Label(session.Profile)}  /  {obj.Schema}  /  {obj.Name}";
         bool Confirm(string text) => MessageBox.Show(this, target + "\n\n" + text,
             "确认" + action.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) == DialogResult.Yes;

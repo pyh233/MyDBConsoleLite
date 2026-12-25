@@ -62,7 +62,7 @@ def verify():
             with zipfile.ZipFile(path) as archive:
                 require(not archive.testzip(), name)
                 verify_runtime(archive.read("MyDBConsoleLite.deps.json"), "win-" + path.stem[-3:])
-                require({"MyDBConsoleLite.exe", "MySqlConnector.dll", "Npgsql.dll", "coreclr.dll",
+                require({"MyDBConsoleLite.exe", "MySqlConnector.dll", "Npgsql.dll", "System.Data.Odbc.dll", "coreclr.dll",
                          "e_sqlite3.dll", "licenses/THIRD-PARTY-NOTICES.txt"} <= set(archive.namelist()), name)
         elif name.endswith(".tar.gz"):
             with tarfile.open(path) as archive:
@@ -71,7 +71,7 @@ def verify():
                             for m in archive), name)
                 verify_runtime(archive.extractfile(prefix + "MyDBConsoleLite.deps.json").read(), "linux-x64")
                 for file in ("MyDBConsoleLite", "install.sh", "uninstall.sh", "libcoreclr.so", "libe_sqlite3.so",
-                             "MySqlConnector.dll", "Npgsql.dll", "licenses/THIRD-PARTY-NOTICES.txt"):
+                             "MySqlConnector.dll", "Npgsql.dll", "System.Data.Odbc.dll", "licenses/THIRD-PARTY-NOTICES.txt"):
                     archive.getmember(prefix + file)
         elif name.endswith(".exe"):
             with path.open("rb") as stream:

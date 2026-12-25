@@ -13,6 +13,7 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var output: (Profile, String)?
     private var testID: UUID?
     private let kind = popup(DBKind.allCases.map { $0.rawValue })
+    private let environment = popup(["未标记", "开发", "测试", "正式"])
     private let name = input("留空使用主机名或文件名")
     private let host = input("主机名或 IP 地址")
     private let port = input()
@@ -58,6 +59,8 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         kind.target = self
         kind.action = #selector(changeKind)
         kind.flex()
+        if let tag = original.environment { environment.selectItem(withTitle: tag) }
+        environment.toolTip = "连接树和标签页会显示环境标记。只读模式需单独设置。"
         name.stringValue = original.name
         host.stringValue = original.host
         port.width(84).stringValue = String(original.port)
@@ -112,7 +115,7 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let heading = row([icon("externaldrive.connected.to.line.below", Ink.blue, 22),
                            textLabel(title, 19, Ink.dark, .semibold), space()], 10)
         let form = column([formLine("连接类型", kind), formLine("连接名", name), server, local,
-                           formLine("", row([readOnly, space()]))], 10)
+                           formLine("环境", row([environment.width(120), separator(), readOnly, space()], 12))], 10)
         let message = row([spinner, status, detail], 6).height(28)
         let footer = row([test, space(), cancel, save], 10)
         for part in [heading, NSView().height(17), form, message, NSView().height(6), line(),
@@ -146,13 +149,23 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func changeKind() {
         let k = selected
         if k != previousKind, k != .sqlite {
-            if ["3306", "5432", ""].contains(port.stringValue) { port.stringValue = String(k.port) }
+            if ["3306", "5432", "1433", ""].contains(port.stringValue) { port.stringValue = String(k.port) }
             if ["root", "postgres", ""].contains(user.stringValue) {
-                user.stringValue = k == .postgres ? "postgres" : "root"
+                user.stringValue = k == .sqlServer ? "" : k == .postgres ? "postgres" : "root"
             }
         }
+        if k == .sqlServer {
+            tls.state = .on
+            tls.title = "加密并验证证书"
+            tls.toolTip = "需要 Microsoft ODBC Driver 18 for SQL Server 和 unixODBC"
+        } else {
+            if previousKind == .sqlServer { tls.state = original.ssl ? .on : .off }
+            tls.title = "要求 TLS 加密"
+            tls.toolTip = "要求传输加密，不校验服务器身份。未勾选时优先使用加密。"
+        }
+        tls.isEnabled = k != .sqlServer
         previousKind = k
-        database.placeholderString = k == .postgres ? "默认 postgres" : "可留空，连接后再选择"
+        database.placeholderString = k == .sqlServer ? "必填，使用 ODBC Driver 18" : k == .postgres ? "默认 postgres" : "可留空，连接后再选择"
         server.isHidden = k == .sqlite
         local.isHidden = k != .sqlite
         invalidateTest()
@@ -222,6 +235,7 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var p = Profile(id: original.id, name: clean(name), kind: selected)
+        p.environment = environment.indexOfSelectedItem > 0 ? environment.titleOfSelectedItem : nil
         p.readOnly = readOnly.state == .on
         if p.kind == .sqlite {
             let path = (clean(file) as NSString).expandingTildeInPath
@@ -235,6 +249,7 @@ final class ConnectionDialog: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         p.host = clean(host)
         p.user = clean(user)
         p.database = clean(database)
+        if selected == .sqlServer && p.database.isEmpty { throw DBError("请填写要连接的 SQL Server 数据库名称。") }
         guard !p.host.isEmpty else { throw DBError("请填写主机名或 IP 地址。") }
         guard let number = Int(clean(port)), (1...65535).contains(number) else { throw DBError("端口必须为 1 到 65535。") }
         p.port = number

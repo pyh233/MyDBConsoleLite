@@ -5,6 +5,10 @@ internal sealed class ConnectionDialog : Form
     private readonly Profile original;
     private readonly ComboBox kind = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly TextBox name = new() { PlaceholderText = "例如 本地开发" };
+    private readonly ComboBox environment = new() { Width = 160, MaxLength = 16, DropDownStyle = ComboBoxStyle.DropDown };
+    private readonly Button color = new() { Text = "颜色…", AutoSize = true };
+    private readonly Label driver = new() { AutoSize = true, ForeColor = PageStyle.Muted, Margin = new Padding(3, 8, 0, 0) };
+    private string tint;
     private readonly TextBox host = new();
     private readonly NumericUpDown port = new() { Minimum = 1, Maximum = 65535 };
     private readonly TextBox user = new();
@@ -36,12 +40,31 @@ internal sealed class ConnectionDialog : Form
         ForeColor = PageStyle.Ink;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(502, 515);
+        ClientSize = new Size(548, 558);
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 98));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        kind.Items.AddRange(["MySQL / MariaDB", "PostgreSQL", "SQLite"]);
+        kind.Items.AddRange(["MySQL / MariaDB", "PostgreSQL", "SQLite", "SQL Server"]);
         kind.SelectedIndex = (int)original.Kind;
         name.Text = original.Name;
+        environment.Items.AddRange(["正式", "测试", "开发"]);
+        environment.Text = original.Environment;
+        tint = original.EnvironmentColor;
+        void RefreshTint()
+        {
+            color.Enabled = !string.IsNullOrWhiteSpace(environment.Text);
+            color.ForeColor = PageStyle.Tint(original with { Environment = environment.Text.Trim(), EnvironmentColor = tint }, PageStyle.Muted);
+        }
+        environment.TextChanged += (_, _) => { tint = ""; RefreshTint(); };
+        color.Click += (_, _) =>
+        {
+            using var picker = new ColorDialog { Color = color.ForeColor, FullOpen = true };
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            tint = $"#{picker.Color.R:X2}{picker.Color.G:X2}{picker.Color.B:X2}";
+            RefreshTint();
+        };
+        var reset = new Button { Text = "清除", AutoSize = true };
+        reset.Click += (_, _) => environment.Text = "";
+        RefreshTint();
         host.Text = original.Host;
         port.Value = original.Port;
         user.Text = original.User;
@@ -61,6 +84,9 @@ internal sealed class ConnectionDialog : Form
             fields.Controls.Add(field, 1, i);
         }
         Row("连接名称", name);
+        var tag = new FlowLayoutPanel { Height = 36, WrapContents = false };
+        tag.Controls.AddRange([environment, color, reset]);
+        Row("环境标签", tag);
         Row("数据库类型", kind);
         Row("主机", host);
         Row("端口", port);
@@ -68,7 +94,7 @@ internal sealed class ConnectionDialog : Form
         Row("密码", password);
         Row("库名 / 文件", database);
         var files = new FlowLayoutPanel { Height = 36, WrapContents = false };
-        files.Controls.AddRange([choose, create]);
+        files.Controls.AddRange([choose, create, driver]);
         Row("", files);
         Row("", save);
         Row("", tls);
@@ -88,7 +114,7 @@ internal sealed class ConnectionDialog : Form
         FormClosed += (_, _) => closing.Cancel();
         kind.SelectedIndexChanged += (_, _) =>
         {
-            port.Value = Kind == DbKind.PostgreSql ? 5432 : 3306;
+            port.Value = Kind switch { DbKind.PostgreSql => 5432, DbKind.SqlServer => 1433, _ => 3306 };
             database.Clear();
             newFile = null;
             tls.Checked = true;
@@ -110,10 +136,16 @@ internal sealed class ConnectionDialog : Form
         bool file = Kind == DbKind.SQLite;
         host.Enabled = port.Enabled = user.Enabled = password.Enabled = tls.Enabled = save.Enabled = !file;
         choose.Visible = create.Visible = file;
+        bool server = Kind == DbKind.SqlServer;
+        if (server) { tls.Checked = true; tls.Enabled = false; }
+        driver.Visible = server;
+        driver.Text = "需安装 Microsoft ODBC Driver 18 for SQL Server";
+        tls.Text = server ? "验证服务器证书和主机名（连接始终加密）" : "强制 TLS，验证证书和主机名";
         database.ReadOnly = file;
         database.PlaceholderText = file ? "选择数据库文件" :
+            server ? "必须填写目标数据库名" :
             Kind == DbKind.PostgreSql ? "默认为 postgres" : "可选，连接后可选择数据库";
-        status.Text = file ? "新建文件将在保存并连接时创建。" : "未勾选强制 TLS 时，连接可能回退到明文传输。";
+        status.Text = server ? "使用 SQL 登录。只读模式仅允许单条 SELECT，建议配合只读账号。" : file ? "新建文件将在保存并连接时创建。" : "未勾选强制 TLS 时，连接可能回退到明文传输。";
     }
 
     private string? newFile;
@@ -140,6 +172,7 @@ internal sealed class ConnectionDialog : Form
         bool fresh = file && newFile == database.Text;
         var profile = original with
         {
+            Environment = environment.Text.Trim(), EnvironmentColor = color.Enabled ? tint : "",
             Name = name.Text.Trim(), Kind = Kind, Host = file ? "" : host.Text.Trim(),
             Port = (int)port.Value, User = file ? "" : user.Text.Trim(), Database = database.Text.Trim(),
             ReadOnly = readOnly.Checked, Tls = !file && tls.Checked, SavePassword = !file && save.Checked
@@ -148,6 +181,12 @@ internal sealed class ConnectionDialog : Form
         if (file ? profile.Database.Length == 0 : profile.Host.Length == 0 || profile.User.Length == 0)
         {
             status.Text = file ? "请选择 SQLite 文件。" : "请填写主机和用户名。";
+            return;
+        }
+        if (Kind == DbKind.SqlServer && profile.Database.Length == 0)
+        {
+            database.Focus();
+            status.Text = "SQL Server 必须填写目标数据库名。";
             return;
         }
         if (fresh && (testing || profile.ReadOnly)) { status.Text = "新文件需要以可写模式保存并连接后才能测试。"; return; }

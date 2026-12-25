@@ -50,27 +50,24 @@ internal sealed partial class MainWindow
             item.Click += (_, _) => { if (db == source && Schema == table.Schema) Run(command); };
             return item;
         }
-        return new ContextMenu
-        {
-            Items =
+        var menu = new ContextMenu();
+        menu.Items.Add(Item("设计表", () => DesignAsync(table)));
+        menu.Items.Add(Item("创建索引…", () => CreateIndexAsync(source, table)));
+        if (source.Profile.Kind != DbKind.SqlServer)
+            menu.Items.Add(Item("重命名表…", async () =>
             {
-                Item("设计表", () => DesignAsync(table)),
-                Item("创建索引…", () => CreateIndexAsync(source, table)),
-                Item("重命名表…", async () =>
-                {
-                    string? name = (await Dialogs.PromptAsync(this, "重命名表", table.Name))?.Trim();
-                    if (string.IsNullOrEmpty(name) || name == table.Name) return;
-                    string target = source.Profile.Kind == DbKind.MySql
-                        ? source.Qualified(table with { Name = name }) : Transfer.Identifier(source.Profile.Kind, name);
-                    Preview(source, table.Schema, "重命名表", $"ALTER TABLE {source.Qualified(table)} RENAME TO {target};");
-                }),
-                Item("生成删除表语句", () =>
-                {
-                    Preview(source, table.Schema, "删除表", $"DROP TABLE {source.Qualified(table)};");
-                    return Task.CompletedTask;
-                })
-            }
-        };
+                string? name = (await Dialogs.PromptAsync(this, "重命名表", table.Name))?.Trim();
+                if (string.IsNullOrEmpty(name) || name == table.Name) return;
+                string target = source.Profile.Kind == DbKind.MySql
+                    ? source.Qualified(table with { Name = name }) : Transfer.Identifier(source.Profile.Kind, name);
+                Preview(source, table.Schema, "重命名表", $"ALTER TABLE {source.Qualified(table)} RENAME TO {target};");
+            }));
+        menu.Items.Add(Item("生成删除表语句", () =>
+        {
+            Preview(source, table.Schema, "删除表", $"DROP TABLE {source.Qualified(table)};");
+            return Task.CompletedTask;
+        }));
+        return menu;
     }
 
     private async Task CreateIndexAsync(DbSession source, DbObject table)

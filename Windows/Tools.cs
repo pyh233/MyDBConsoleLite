@@ -44,6 +44,45 @@ internal sealed partial class MainForm
             AddQuery(db, schema, dialog.Sql, "设计 · " + design.Name).Dirty = true;
     }
 
+    private async Task CreateIndexAsync(DbSession db, DbObject table)
+    {
+        if (table.IsView || db.Profile.ReadOnly) return;
+        var fields = await db.FieldsAsync(table, closing.Token);
+        if (closing.IsCancellationRequested || sessions.GetValueOrDefault(db.Profile.Id) != db) return;
+        using var dialog = new Form
+        {
+            Text = "创建索引  ·  " + table.Name, StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(470, 352), MinimumSize = new Size(415, 300), ShowInTaskbar = false,
+            AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi
+        };
+        var columns = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, HorizontalScrollbar = true };
+        foreach (var field in fields) columns.Items.Add(field.Name);
+        var name = new ToolStripTextBox { AutoSize = false, Width = 210 };
+        name.TextBox.PlaceholderText = "留空时根据第一个字段生成";
+        var unique = PageStyle.Button("唯一索引", "要求索引键值唯一", PageStyle.Blue);
+        unique.CheckOnClick = true;
+        unique.CheckedChanged += (_, _) => unique.ForeColor = unique.Checked ? Color.White : PageStyle.Blue;
+        var preview = PageStyle.Button("生成 SQL →", "在查询页查看并手动运行", PageStyle.Green);
+        preview.Alignment = ToolStripItemAlignment.Right;
+        preview.Click += (_, _) =>
+        {
+            if (columns.CheckedItems.Count == 0) { MessageBox.Show(dialog, "请选择至少一个字段。"); return; }
+            dialog.DialogResult = DialogResult.OK;
+        };
+        var footer = PageStyle.Bar(preview, new PageStyle.InfoLabel { Text = "按列表顺序创建，可在 SQL 中调整字段顺序。" });
+        footer.Dock = DockStyle.Bottom;
+        dialog.Controls.AddRange([columns, footer, PageStyle.Bar(new ToolStripLabel("索引名"), name, unique)]);
+        if (dialog.ShowDialog(this) != DialogResult.OK || sessions.GetValueOrDefault(db.Profile.Id) != db) return;
+        string Id(string value) => Transfer.Identifier(db.Profile.Kind, value);
+        var selected = columns.CheckedItems.Cast<string>().ToArray();
+        string index = name.Text.Trim();
+        if (index.Length == 0) index = $"idx_{table.Name}_{selected[0]}";
+        string target = db.Profile.Kind == DbKind.SQLite ? Id(table.Name) : db.Qualified(table);
+        string qualifier = unique.Checked ? "UNIQUE " : "";
+        string sql = $"CREATE {qualifier}INDEX {Id(index)} ON {target} ({string.Join(", ", selected.Select(Id))});";
+        AddQuery(db, table.Schema, sql, "创建索引 · " + table.Name).Dirty = true;
+    }
+
     private void ShowHistory()
     {
         if (current == null || !sessions.TryGetValue(current.Id, out var db))

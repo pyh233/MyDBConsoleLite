@@ -106,11 +106,12 @@ extension Console {
         let back = button("移回主窗口", "arrow.down.left.square", Ink.blue) { [weak self, weak page] in
             if let page { self?.restoreTab(page) }
         }
-        let location = textLabel(page.session.profile.name + "  /  " + page.schema, 12, Ink.sub).flex()
+        let location = textLabel(page.session.profile.location(page.schema), 12, Ink.sub).flex()
         let save = button("保存", "square.and.arrow.down", Ink.blue) { [weak self] in self?.saveQuery() }
         save.isHidden = page.editor == nil && page.designer == nil
         let header = row([back, separator(), location, space(), save], 8, 10).height(36).bg(Ink.gray)
         let content = NSView()
+        page.restoreTable()
         content.fill(page.view)
         page.grid.restoreViewport()
         child.contentView = column([header, line(), content.flex(.vertical)])
@@ -123,14 +124,14 @@ extension Console {
     }
 
     func updateFloatingTitle(_ page: Page, _ child: NSWindow) {
-        child.title = page.name + " — " + page.session.profile.name + " / " + page.schema
+        child.title = page.name + " — " + page.session.profile.location(page.schema)
         child.isDocumentEdited = page.dirty
         if let header = (child.contentView as? NSStackView)?.arrangedSubviews.first as? NSStackView {
             let menu = header.menu ?? TabContextMenu(self, page)
             header.menu = menu
             header.arrangedSubviews.forEach { $0.menu = menu }
             header.arrangedSubviews.compactMap { $0 as? NSTextField }.first?.stringValue =
-                page.session.profile.name + "  /  " + page.schema
+                page.session.profile.location(page.schema)
         }
     }
 

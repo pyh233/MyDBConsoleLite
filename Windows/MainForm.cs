@@ -113,7 +113,7 @@ internal sealed partial class MainForm : Form
             ActionButton("检查更新", "检查 GitHub 发布的新版本", () => _ = Guard(CheckUpdatesAsync)), view);
         bar.Padding = new Padding(8, 8, 8, 8);
         var footer = new StatusStrip { BackColor = PageStyle.Light, ForeColor = PageStyle.Muted, SizingGrip = false };
-        footer.Items.AddRange([status, new ToolStripStatusLabel("MyDBConsole Lite   0.4.0")]);
+        footer.Items.AddRange([status, new ToolStripStatusLabel("MyDBConsole Lite   0.5.0")]);
         Controls.AddRange([sidebar, bar, footer]);
         ConfigureTree();
         tabs.Click += (_, _) => ActivatedPage();
@@ -125,7 +125,8 @@ internal sealed partial class MainForm : Form
             if (Screen.FromControl(this).WorkingArea.Width < Width || Screen.FromControl(this).WorkingArea.Height < Height)
                 WindowState = FormWindowState.Maximized;
             var demo = Root(Guid.Empty, "本地示例");
-            foreach (var entry in store.Entries) Root(entry.Profile.Id, entry.Profile.Name);
+            foreach (var entry in store.Entries)
+                Root(entry.Profile.Id, PageStyle.Label(entry.Profile)).ForeColor = PageStyle.Tint(entry.Profile, PageStyle.Muted);
             status.Text = "双击连接以打开，右键可编辑连接";
             if (store.Entries.Count == 0) await Guard(() => ConnectAsync(demo));
         };
@@ -145,8 +146,10 @@ internal sealed partial class MainForm : Form
     {
         current = target;
         DbSession? db = target == null ? null : sessions.GetValueOrDefault(target.Id);
+        status.ForeColor = db == null ? PageStyle.Muted : PageStyle.Tint(db.Profile, PageStyle.Muted);
         status.Text = db == null ? "双击连接以打开，右键可编辑连接" :
-            string.Join("   /   ", new[] { db.Profile.Name, target?.Schema, target?.Object?.Name }
+            string.Join("   /   ", new[] { PageStyle.Label(db.Profile),
+                    db.Profile.Kind == DbKind.SqlServer ? SqlServer.Database(db.Profile) : null, target?.Schema, target?.Object?.Name }
                 .Where(s => !string.IsNullOrEmpty(s))) + (db.Profile.ReadOnly ? "    ·    只读" : "");
         inspector.Display(area.Panel2Collapsed ? null : db, area.Panel2Collapsed ? null : target?.Object);
     }

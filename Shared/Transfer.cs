@@ -10,6 +10,7 @@ internal static class Transfer
     internal static string Identifier(DbKind kind, string name)
     {
         if (string.IsNullOrEmpty(name) || name.Contains('\0')) throw new ArgumentException("无效的数据库对象名称。");
+        if (kind == DbKind.SqlServer) return "[" + name.Replace("]", "]]") + "]";
         string quote = kind == DbKind.MySql ? "`" : "\"";
         return quote + name.Replace(quote, quote + quote) + quote;
     }
@@ -22,7 +23,7 @@ internal static class Transfer
             return $"CAST(X'{Convert.ToHexString(Encoding.UTF8.GetBytes(text))}' AS TEXT)";
         if (kind == DbKind.PostgreSql && text.Contains('\\'))
             return "E'" + text.Replace("\\", "\\\\").Replace("'", "''") + "'";
-        return "'" + text.Replace("'", "''") + "'";
+        return (kind == DbKind.SqlServer ? "N'" : "'") + text.Replace("'", "''") + "'";
     }
 
     private static void Check(DataTable data)
@@ -54,6 +55,8 @@ internal static class Transfer
     public static void WriteSql(Stream output, DataTable data, DbKind kind, DbObject? table, DataTable? fields = null, CancellationToken ct = default)
     {
         Check(data);
+        if (kind == DbKind.SqlServer)
+            throw new NotSupportedException("SQL Server 仅支持导出 CSV 或 JSON。");
         string Id(string name) => Identifier(kind, name);
         string target = table == null ? Id("exported_data") : Id(table.Schema) + "." + Id(table.Name);
         var generated = fields == null ? [] : DesignField.From(fields).Where(f => f.Generated).Select(f => f.Name).ToHashSet();

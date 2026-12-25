@@ -25,6 +25,7 @@ internal static class SqlEditor
         TABLES TABLESPACE TEMP TEMPORARY THEN TEXT TIME TIMESTAMP TIMESTAMPTZ TINYINT TO TRANSACTION TRIGGER
         TRUE TRUNCATE UNION UNIQUE UNSIGNED UPDATE USE USING UUID VACUUM VALUES VARBINARY VARCHAR VARCHAR2
         VARYING VIEW VIRTUAL WHEN WHERE WHILE WINDOW WITH WITHOUT YEAR ZONE
+        DATETIME2 DATETIMEOFFSET EXEC GO NCHAR OUTPUT STRICT TOP UNLOGGED UNIQUEIDENTIFIER
         ABS AVG COALESCE CONCAT COUNT DATE_FORMAT DENSE_RANK FORMAT GROUP_CONCAT IFNULL JSON_EXTRACT
         LAG LEAD LENGTH LOWER MAX MIN NOW NULLIF RANK ROUND ROW_NUMBER STRFTIME SUBSTR SUBSTRING SUM TRIM UPPER
         """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
@@ -58,6 +59,8 @@ internal static class SqlEditor
         string words = string.Concat(Keywords.Select(w => $"<Word>{w}</Word>"));
         string mysql = dialect == DbKind.MySql
             ? """<Span color="Comment"><Begin>\#</Begin></Span>""" : "";
+        string brackets = dialect is DbKind.SqlServer or DbKind.SQLite
+            ? """<Span begin="\[" end="\]"/>""" : "";
         string xshd = $$"""
             <SyntaxDefinition name="SQL" xmlns="http://icsharpcode.net/sharpdevelop/syntaxdefinition/2008">
               <Color name="Comment" foreground="#758299"/>
@@ -67,6 +70,7 @@ internal static class SqlEditor
               <RuleSet ignoreCase="true">
                 <Span color="Comment"><Begin>--</Begin></Span>
                 {{mysql}}
+                {{brackets}}
                 <Span color="Comment" multiline="true" begin="/\*" end="\*/"/>
                 <Span color="String" multiline="true" begin="'" end="'"/>
                 <Span begin="&quot;" end="&quot;"/>
@@ -83,6 +87,11 @@ internal static class SqlEditor
     // A confirmation aid. Permissions and read-only settings are enforced by the database.
     internal static (bool HasStatement, bool NeedsConfirmation) Inspect(string sql, DbKind dialect)
     {
+        if (dialect == DbKind.SqlServer)
+        {
+            bool hasSql = Scan(sql, dialect).Any(t => t.Kind is not (Kind.Comment or Kind.Separator));
+            return (hasSql, hasSql && !SqlServer.IsQuery(sql));
+        }
         bool first = true, any = false, show = false;
         foreach (var token in Scan(sql, dialect))
         {
@@ -137,11 +146,11 @@ internal static class SqlEditor
                 while (i < n && depth > 0)
                 {
                     if (text[i] == '*' && At(i + 1) == '/') { depth--; i += 2; }
-                    else if (pg && text[i] == '/' && At(i + 1) == '*') { depth++; i += 2; }
+                    else if ((pg || dialect == DbKind.SqlServer) && text[i] == '/' && At(i + 1) == '*') { depth++; i += 2; }
                     else i++;
                 }
             }
-            else if (c is '\'' or '"' || (c == '`' && !pg) || (c == '[' && dialect == DbKind.SQLite))
+            else if (c is '\'' or '"' || (c == '`' && !pg) || (c == '[' && dialect is DbKind.SQLite or DbKind.SqlServer))
             {
                 char close = c == '[' ? ']' : c;
                 bool escape = mysql || (pg && c == '\'' && start > 0 && text[start - 1] is 'e' or 'E');
@@ -150,7 +159,7 @@ internal static class SqlEditor
                     char current = text[i++];
                     if (current == close)
                     {
-                        if (close == ']' || At(i) != close) break;
+                        if (close == ']' && dialect == DbKind.SQLite || At(i) != close) break;
                         i++;
                     }
                     else if (escape && current == '\\' && i < n) i++;

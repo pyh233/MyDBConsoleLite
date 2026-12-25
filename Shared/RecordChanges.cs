@@ -26,6 +26,8 @@ internal sealed partial class DbSession
     private void EnsureWritable(DbObject obj)
     {
         CheckCatalog(obj.Schema);
+        if (Profile.Kind == DbKind.SqlServer)
+            throw new NotSupportedException("SQL Server 暂不支持表格编辑和 CSV 导入，请在查询页手动检查和运行 SQL。");
         if (Profile.ReadOnly || obj.IsView) throw new InvalidOperationException("只读连接和视图不能修改数据。");
     }
 

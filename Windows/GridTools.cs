@@ -12,6 +12,20 @@ internal static class PageStyle
     internal static readonly Color Line = Color.FromArgb(222, 228, 237);
     internal static readonly Color Light = Color.FromArgb(245, 248, 252);
 
+    internal static string Label(Profile p) =>
+        string.IsNullOrWhiteSpace(p.Environment) ? p.Name : $"[{p.Environment}] {p.Name}";
+
+    internal static Color Tint(Profile p, Color fallback)
+    {
+        if (string.IsNullOrWhiteSpace(p.Environment)) return fallback;
+        if (p.EnvironmentColor is { Length: 7 } hex && hex[0] == '#' && hex.Skip(1).All(Uri.IsHexDigit))
+        {
+            Color color = ColorTranslator.FromHtml(hex);
+            return color.GetBrightness() > 0.72f ? ControlPaint.Dark(color) : color;
+        }
+        return p.Environment switch { "正式" => Red, "测试" => Color.FromArgb(172, 99, 8), "开发" => Green, _ => Blue };
+    }
+
     internal static ToolStrip Bar(params ToolStripItem[] items) => new(items)
     {
         Dock = DockStyle.Top,
@@ -89,6 +103,17 @@ internal static class GridTools
     private sealed class ResultGrid : DataGridView
     {
         internal int Offset;
+        internal string FindText = "";
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keys)
+        {
+            if (ReadOnly && DataSource is DataTable && keys is (Keys.Control | Keys.F) or Keys.F3 or (Keys.Shift | Keys.F3))
+            {
+                FindOnPage(this, keys == (Keys.Control | Keys.F), keys.HasFlag(Keys.Shift));
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keys);
+        }
         internal ResultGrid() => DoubleBuffered = true;
 
         protected override void OnRowPostPaint(DataGridViewRowPostPaintEventArgs e)
@@ -123,6 +148,45 @@ internal static class GridTools
             }
             base.OnCellPainting(e);
         }
+    }
+
+    // Walk the existing sorted data view in display order. Reading grid.Rows for each
+    // nonmatching cell would force WinForms to instantiate every row on a large page.
+    internal static void FindOnPage(DataGridView control, bool prompt = true, bool previous = false)
+    {
+        if (control is not ResultGrid grid || grid.DataSource is not DataTable table) return;
+        if (prompt || grid.FindText.Length == 0)
+        {
+            var term = ConnectionDialog.Prompt(grid, "查找当前页  ·  F3 下一个，Shift+F3 上一个", grid.FindText);
+            if (string.IsNullOrEmpty(term) || grid.IsDisposed || grid.DataSource != table) return;
+            grid.FindText = term;
+        }
+        var columns = grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Visible)
+            .OrderBy(c => c.DisplayIndex).ToArray();
+        var rows = table.DefaultView;
+        int width = columns.Length;
+        if (width == 0) return;
+        var current = grid.CurrentCell;
+        int cursor = prompt || current == null || !current.Selected ? -1 :
+            current.RowIndex * width + Array.IndexOf(columns, current.OwningColumn);
+        int length = rows.Count * width;
+        for (int i = 0; i < length; i++)
+        {
+            cursor += previous ? -1 : 1;
+            if (cursor < 0) cursor = length - 1;
+            if (cursor == length) cursor = 0;
+            int row = cursor / width;
+            var column = columns[cursor % width];
+            object cell = rows[row][column.DataPropertyName];
+            if (!(cell is DBNull ? "NULL" : cell.ToString() ?? "").Contains(grid.FindText, StringComparison.OrdinalIgnoreCase))
+                continue;
+            grid.ClearSelection();
+            grid.CurrentCell = grid[column.Index, row];
+            grid.CurrentCell.Selected = true;
+            grid.Focus();
+            return;
+        }
+        MessageBox.Show(grid, "当前页未找到匹配的单元格。", "查找");
     }
 
     public static DataGridView Create()
@@ -239,16 +303,18 @@ internal static class GridTools
         if (grid.IsDisposed || grid.DataSource is not DataTable data || data.Columns.Count == 0) return;
         using var dialog = new SaveFileDialog
         {
-            Title = "导出当前表格", Filter = "CSV 表格（防止公式执行）|*.csv|JSON 文件|*.json|SQL 插入语句|*.sql|CSV 数据交换（原始值）|*.csv", FileName = "查询结果",
+            Title = "导出当前表格", FileName = "查询结果",
+            Filter = "CSV 表格（防止公式执行）|*.csv|JSON 文件|*.json|" +
+                (kind == DbKind.SqlServer ? "" : "SQL 插入语句|*.sql|") + "CSV 数据交换（原始值）|*.csv",
             AddExtension = true, OverwritePrompt = true
         };
         if (dialog.ShowDialog(grid) != DialogResult.OK || grid.IsDisposed) return;
-        if (dialog.FilterIndex == 4 && MessageBox.Show(grid,
+        int format = kind == DbKind.SqlServer && dialog.FilterIndex == 3 ? 4 : dialog.FilterIndex;
+        if (format == 4 && MessageBox.Show(grid,
             "原始 CSV 保留全部文本，表格软件可能将部分内容当作公式执行。仅用于数据库交换，继续导出吗？",
             "导出原始 CSV", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         string file = dialog.FileName;
-        int format = dialog.FilterIndex;
         using var source = new CancellationTokenSource();
         using var progress = new Form
         {

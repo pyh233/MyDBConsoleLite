@@ -36,7 +36,7 @@ internal sealed partial class MainForm
         internal void UpdateTitle()
         {
             Text = (Body is QueryPage { Dirty: true } ? "● " : "") + Title.Replace("&", "&&");
-            ToolTipText = $"{Db.Profile.Name} / {Target.Schema} / {Title}";
+            ToolTipText = $"{PageStyle.Label(Db.Profile)} / {Target.Schema} / {Title}";
         }
 
         internal Target Selection()
@@ -193,8 +193,8 @@ internal sealed partial class MainForm
         if (FileTab(path) is { } page)
         {
             if (page.Db == db && page.Target.Schema == schema) { Present(page); return; }
-            string prompt = $"此文件已在 {page.Db.Profile.Name} / {page.Target.Schema} 打开。\n\n" +
-                $"要在 {db.Profile.Name} / {schema} 中打开磁盘上的副本吗？原选项卡未保存的修改将留在原处。";
+            string prompt = $"此文件已在 {PageStyle.Label(page.Db.Profile)} / {page.Target.Schema} 打开。\n\n" +
+                $"要在 {PageStyle.Label(db.Profile)} / {schema} 中打开磁盘上的副本吗？原选项卡未保存的修改将留在原处。";
             if (MessageBox.Show(this, prompt, "打开到其他数据库", MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             // Keep one file writer. A new target gets its own unsaved editor, never the old session.

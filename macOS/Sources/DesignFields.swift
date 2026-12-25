@@ -54,6 +54,10 @@ private struct FieldDraft {
     func editable(_ part: FieldPart, kind: DBKind) -> Bool {
         let source = value.original
         if source?.generated == true || source?.extra.localizedCaseInsensitiveContains("IDENTITY") == true { return false }
+        if kind == .sqlServer, let source {
+            guard !source.pk else { return false }
+            return part == .type || part == .required || (part == .length && type.sized) || (part == .scale && type.decimal)
+        }
         if kind != .mysql && source != nil { return part == .name }
         switch part {
         case .generated: return false
@@ -61,7 +65,7 @@ private struct FieldDraft {
         case .increment: return kind == .mysql && (value.autoIncrement || (type.integer && value.defaultValue == nil))
         case .required: return !value.pk && !value.autoIncrement
         case .defaultValue: return !value.autoIncrement
-        case .comment: return kind != .sqlite
+        case .comment: return kind == .mysql || kind == .postgres
         case .length: return type.sized
         case .scale: return type.decimal || !type.scale.isEmpty
         default: return true
@@ -218,6 +222,7 @@ final class DesignFields: NSView, NSTableViewDelegate, NSTableViewDataSource, NS
         window?.makeFirstResponder(table)
         var column = DesignColumn()
         if kind == .sqlite { column.type = "TEXT" }
+        if kind == .sqlServer { column.type = "NVARCHAR(255)" }
         rows.insert(FieldDraft(column), at: index)
         table.reloadData()
         select(index)
@@ -267,6 +272,7 @@ final class DesignFields: NSView, NSTableViewDelegate, NSTableViewDataSource, NS
 
     private var types: [String] {
         switch kind {
+        case .sqlServer: return DBKind.sqlServerTypes
         case .mysql:
             return ["INT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL(12,2)", "DOUBLE", "FLOAT", "BOOLEAN", "DATE", "DATETIME",
                     "TIMESTAMP", "TIMESTAMP(3)", "TIME", "VARCHAR(255)", "CHAR(32)", "TEXT", "LONGTEXT", "BLOB", "JSON"]

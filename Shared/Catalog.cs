@@ -32,12 +32,18 @@ internal sealed partial class DbSession
     public async Task<List<string>> SchemasAsync(CancellationToken ct)
     {
         if (Profile.Kind == DbKind.SQLite) { ct.ThrowIfCancellationRequested(); return ["main"]; }
-        var sql = Profile.Kind == DbKind.MySql ? "SHOW DATABASES" : """
+        var sql = Profile.Kind == DbKind.MySql ? "SHOW DATABASES" :
+            Profile.Kind == DbKind.SqlServer ? SqlServer.Schemas : """
             SELECT schema_name FROM information_schema.schemata
             WHERE schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp%'
             """;
         var table = await CatalogAsync(sql, ct).ConfigureAwait(false);
-        string first = Profile.Kind == DbKind.PostgreSql ? "public" : Profile.Database;
+        string first = Profile.Kind switch
+        {
+            DbKind.PostgreSql => "public",
+            DbKind.SqlServer => "dbo",
+            _ => Profile.Database
+        };
         int Rank(string name) => name == first ? 0 : name is
             "information_schema" or "performance_schema" or "sys" or "mysql" or "pg_catalog" ? 2 : 1;
         return table.AsEnumerable().Select(row => (string)row[0])
@@ -49,6 +55,7 @@ internal sealed partial class DbSession
         CheckCatalog(schema);
         var sql = Profile.Kind switch
         {
+            DbKind.SqlServer => SqlServer.Objects,
             DbKind.SQLite => """
                 SELECT name, type, NULL FROM main.sqlite_schema
                 WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY name
@@ -84,6 +91,7 @@ internal sealed partial class DbSession
         CheckCatalog(schema);
         var sql = Profile.Kind switch
         {
+            DbKind.SqlServer => SqlServer.Tables,
             DbKind.SQLite => """
                 SELECT name AS 名称, ncol AS 字段数 FROM pragma_table_list
                 WHERE schema=@schema AND type IN ('table','virtual','shadow')
@@ -92,7 +100,9 @@ internal sealed partial class DbSession
             DbKind.MySql => """
                 SELECT TABLE_NAME AS 名称, TABLE_ROWS AS 行, DATA_LENGTH AS 数据长度,
                        ENGINE AS 引擎, CREATE_TIME AS 创建日期, UPDATE_TIME AS 修改日期,
-                       TABLE_COLLATION AS 排序规则, TABLE_COMMENT AS 注释
+                       TABLE_COLLATION AS 排序规则, TABLE_COMMENT AS 注释,
+                       (SELECT c.CHARACTER_SET_NAME FROM information_schema.COLLATIONS c
+                        WHERE c.COLLATION_NAME=TABLE_COLLATION) AS 字符集
                 FROM information_schema.tables
                 WHERE TABLE_SCHEMA=@schema AND TABLE_TYPE NOT LIKE '%VIEW%' ORDER BY TABLE_NAME
                 """,
@@ -118,6 +128,7 @@ internal sealed partial class DbSession
 
     private string ColumnsSql() => Profile.Kind switch
         {
+            DbKind.SqlServer => SqlServer.Columns,
             DbKind.SQLite => """
                 SELECT name AS 字段名, type AS 类型, NULL AS 注释,
                        CASE WHEN pk > 0 THEN '是' ELSE '' END AS 主键,
@@ -127,7 +138,8 @@ internal sealed partial class DbSession
                 """,
             DbKind.MySql => """
                 SELECT COLUMN_NAME AS 字段名, COLUMN_TYPE AS 类型, COLUMN_COMMENT AS 注释,
-                       COLUMN_KEY AS 键, IS_NULLABLE AS 允许空值, COLUMN_DEFAULT AS 默认值, EXTRA AS 额外
+                       COLUMN_KEY AS 键, IS_NULLABLE AS 允许空值, COLUMN_DEFAULT AS 默认值, EXTRA AS 额外,
+                       CHARACTER_SET_NAME AS 字符集, COLLATION_NAME AS 排序规则
                 FROM information_schema.columns
                 WHERE TABLE_SCHEMA=@schema AND TABLE_NAME=@name ORDER BY ORDINAL_POSITION
                 """,
@@ -151,6 +163,7 @@ internal sealed partial class DbSession
     public Task<DataTable> IndexesAsync(DbObject obj, CancellationToken ct)
         => MetadataAsync(obj, Profile.Kind switch
         {
+            DbKind.SqlServer => SqlServer.Indexes,
             DbKind.SQLite => """
                 SELECT i.name AS 索引名, CASE i."unique" WHEN 1 THEN '是' ELSE '否' END AS 唯一,
                        s.sql AS 定义 FROM pragma_index_list(@name,@schema) i
@@ -172,6 +185,8 @@ internal sealed partial class DbSession
     public async Task<string> DdlAsync(DbObject obj, CancellationToken ct)
     {
         CheckCatalog(obj.Schema);
+        if (Profile.Kind == DbKind.SqlServer)
+            return await SqlServerDdlAsync(obj, ct).ConfigureAwait(false);
         DataTable table;
         if (Profile.Kind == DbKind.MySql)
         {
@@ -223,6 +238,7 @@ internal sealed partial class DbSession
     {
         string sql = Profile.Kind switch
         {
+            DbKind.SqlServer => SqlServer.Info,
             DbKind.SQLite => """
                 SELECT ncol AS 字段数, (SELECT count(*) FROM pragma_index_list(@name,@schema)) AS 索引数,
                        CASE wr WHEN 1 THEN '是' ELSE '否' END AS "WITHOUT ROWID",
@@ -238,7 +254,9 @@ internal sealed partial class DbSession
                        UPDATE_TIME AS 更新时间, TABLE_COLLATION AS 排序规则, ROW_FORMAT AS 行格式,
                        AVG_ROW_LENGTH AS 平均行长度, MAX_DATA_LENGTH AS 最大数据长度, INDEX_LENGTH AS 索引长度,
                        CHECK_TIME AS 检查时间, AUTO_INCREMENT AS 自动递增值, DATA_FREE AS 可用空间,
-                       CREATE_OPTIONS AS 创建选项, TABLE_COMMENT AS 注释
+                       CREATE_OPTIONS AS 创建选项, TABLE_COMMENT AS 注释,
+                       (SELECT c.CHARACTER_SET_NAME FROM information_schema.COLLATIONS c
+                        WHERE c.COLLATION_NAME=TABLE_COLLATION) AS 字符集
                 FROM information_schema.tables WHERE TABLE_SCHEMA=@schema AND TABLE_NAME=@name
                 """,
             _ => """

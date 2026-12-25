@@ -11,6 +11,7 @@ internal sealed class QueryPage : UserControl
     private readonly CodeEditor editor = new() { Dock = DockStyle.Fill, AccessibleName = "SQL 编辑器" };
     private readonly ToolStripButton run = PageStyle.Button("▶  运行", "运行选中 SQL 或全文  Ctrl+Enter", PageStyle.Green);
     private readonly ToolStripButton stop = PageStyle.Button("■  停止", "取消当前查询  Esc", PageStyle.Red);
+    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新执行 SQL  Ctrl+F", PageStyle.Blue);
     private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV、JSON 或 SQL", PageStyle.Blue);
     private readonly ToolStripComboBox limit = PageStyle.Picker(100, Limits.Select(n => $"{n:N0} 行").ToArray());
     private readonly ToolStripComboBox selector = PageStyle.Picker(110);
@@ -72,11 +73,13 @@ internal sealed class QueryPage : UserControl
             TargetActivated?.Invoke();
             ShowPosition();
         };
-        string context = session.Profile.Name + (schema.Length == 0 ? "" : $"  /  {schema}");
+        bool server = session.Profile.Kind == DbKind.SqlServer;
+        string context = PageStyle.Label(session.Profile) + (server ? $"  /  {SqlServer.Database(session.Profile)}" : "") +
+            (schema.Length == 0 ? "" : $"  /  {schema}");
         if (session.Profile.ReadOnly) context += "  ·  只读";
         var connection = new PageStyle.InfoLabel
         {
-            Text = context, ToolTipText = context + "。同一连接的查询选项卡共享事务。", ForeColor = PageStyle.Muted
+            Text = context, ToolTipText = context + "。同一连接的查询选项卡共享事务。", ForeColor = PageStyle.Tint(session.Profile, PageStyle.Muted)
         };
         limit.SelectedIndex = 1;
         limit.Alignment = ToolStripItemAlignment.Right;
@@ -113,8 +116,15 @@ internal sealed class QueryPage : UserControl
             }
             catch (Exception e) { SetStatus(e.Message, PageStyle.Red); }
         };
+        if (server)
+        {
+            explain.Available = format.Available = false;
+            export.ToolTipText = "导出当前结果集为 CSV 或 JSON";
+            connection.ToolTipText += "架构仅用于浏览和生成 SQL，未限定架构时遵循登录账号的默认架构。";
+        }
         var bar = PageStyle.Bar(run, stop, explain, format, new ToolStripSeparator(), limit, connection);
-        var resultsBar = PageStyle.Bar(selector, export, status);
+        find.Click += (_, _) => GridTools.FindOnPage(grid);
+        var resultsBar = PageStyle.Bar(selector, find, export, status);
         resultsBar.BackColor = PageStyle.Light;
         var split = new SplitContainer
         {
@@ -131,7 +141,8 @@ internal sealed class QueryPage : UserControl
         Controls.AddRange([split, bar]);
         bar.Items.Add(position);
         ShowPosition();
-        ShowMessage("按 Ctrl+Enter 运行选中的 SQL。未选中内容时运行全文。", "就绪");
+        ShowMessage("按 Ctrl+Enter 运行选中的 SQL。未选中内容时运行全文。" +
+            (server ? "\r\nSQL Server 使用登录账号的默认架构，请写明 [架构].[表名]。每次运行发送一个完整批次，不支持 GO。" : ""), "就绪");
         ActiveControl = editor;
     }
 
@@ -147,6 +158,11 @@ internal sealed class QueryPage : UserControl
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (editor.IsComposing) return base.ProcessCmdKey(ref msg, keyData);
+        if (keyData == (Keys.Control | Keys.F) && CurrentGrid != null)
+        {
+            GridTools.FindOnPage(grid);
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.Enter))
         {
             _ = RunAsync();
@@ -184,7 +200,9 @@ internal sealed class QueryPage : UserControl
                 return;
             }
             string preview = sql.Length <= 500 ? sql : sql[..500] + "…";
-            string prompt = $"连接  {session.Profile.Name}  /  {schema}\n\n" +
+            string target = session.Profile.Kind == DbKind.SqlServer
+                ? $"{SqlServer.Database(session.Profile)}（请在 SQL 中明确架构）" : schema;
+            string prompt = $"连接  {PageStyle.Label(session.Profile)}  /  {target}\n\n" +
                 "同一连接的查询选项卡共享事务。提交或回滚会影响其他选项卡的未提交修改。\n" +
                 $"以下 SQL 可能更改数据、结构或连接设置。确认运行吗？\n\n{preview}";
             if (MessageBox.Show(this, prompt, "确认执行 SQL", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
@@ -252,7 +270,7 @@ internal sealed class QueryPage : UserControl
         {
             bool table = result.Data.Columns.Count > 0;
             GridTools.Bind(grid, result.Data);
-            grid.Visible = export.Enabled = table;
+            grid.Visible = find.Enabled = export.Enabled = table;
             note.Visible = !table;
             message.Text = result.Message;
             message.ForeColor = PageStyle.Ink;
@@ -271,7 +289,7 @@ internal sealed class QueryPage : UserControl
         selector.Visible = false;
         grid.DataSource = null;
         grid.Columns.Clear();
-        grid.Visible = export.Enabled = false;
+        grid.Visible = find.Enabled = export.Enabled = false;
         note.Visible = true;
         message.Text = text.ReplaceLineEndings();
         message.ForeColor = error ? PageStyle.Red : PageStyle.Muted;

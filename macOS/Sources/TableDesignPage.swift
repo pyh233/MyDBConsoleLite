@@ -31,6 +31,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
     private let insert = button("插入","arrow.left.circle",Ink.blue,tip:"在所选字段上方插入") {}
     private let remove = button("删除","minus.circle",.systemRed,tip:"从草稿中移除所选字段") {}
     private let openSQL = button("打开变更 SQL","square.and.pencil",Ink.blue,tip:"在查询中检查变更 SQL  ⌘S") {}
+    private let modifyOptions = button("修改引擎与字符集", "gearshape", Ink.blue) {}
     private let addIndex = button("创建索引","plus.circle",Ink.green) {}
     private let note = textLabel("",12,Ink.sub).flex()
     private let commentPane = NSView()
@@ -58,11 +59,15 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
         insert.handler = { [weak self] in self?.fields.insert() }
         remove.handler = { [weak self] in self?.fields.remove() }
         openSQL.handler = { [weak self] in self?.openPreview() }
+        modifyOptions.handler = { [weak self] in
+            guard let self, let p = self.page else { return }
+            p.app.alterTableOptions(p.session, self.table)
+        }
         addIndex.handler = { [weak self] in
             if let self, let p = self.page { p.app.createIndex(p.session,self.table) }
         }
         let reload = button("","arrow.clockwise",Ink.blue,tip:"重新读取表结构  ⌘R") { [weak self] in self?.reload() }
-        let actions = row([add,insert,remove,addIndex,caption,openSQL,reload],6,10)
+        let actions = row([add,insert,remove,addIndex,modifyOptions,caption,openSQL,reload],6,10)
         let commands = toolbarScroller(actions,height:40,minWidth:440)
         let tabStrip = NSView()
         tabStrip.addSubview(sections)
@@ -119,6 +124,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
                     comment = try db.run(sql,limit:1).rows.first?[0] ?? ""
                 case .postgres:
                     comment = try db.run("SELECT pg_catalog.obj_description(\(k.literal(t.ref(k)))::regclass,'pg_class')",limit:1).rows.first?[0] ?? ""
+                case .sqlServer: comment = t.comment
                 case .sqlite: comment = ""
                 }
                 return (columns,ddl,comment)
@@ -131,7 +137,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
                 self.ddl = ddl
                 self.table.comment = comment
                 self.comment.string = comment
-                self.comment.isEditable = !self.readOnly && k != .sqlite
+                self.comment.isEditable = !self.readOnly && (k == .postgres || k == .mysql)
                 self.fields.load(columns.map(DesignColumn.init),kind:k,readOnly:self.readOnly)
                 self.revision += 1
                 page.dirty = false
@@ -165,6 +171,8 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
         add.isEnabled = writable
         insert.isEnabled = writable && fields.hasSelection
         remove.isEnabled = insert.isEnabled
+        modifyOptions.isHidden = section != 4 || readOnly || kind != .mysql
+        modifyOptions.isEnabled = writable
         addIndex.isHidden = section != 1 || readOnly
         openSQL.isHidden = readOnly
         openSQL.isEnabled = writable && page?.dirty == true
@@ -202,7 +210,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
             setHint(readOnly ? "只读连接  ·  \(original.count) 个字段" :
                 (kind == .mysql ? "双击修改字段，选中行可插入或删除  ·  变更需在 SQL 查询中执行" : "支持追加字段、重命名和删除  ·  变更需在 SQL 查询中执行"))
         case 5:
-            setHint(kind == .sqlite ? "SQLite 不支持表注释" : readOnly ? "只读连接" : "修改表注释后可在「SQL 预览」查看变更")
+            setHint(kind == .sqlServer ? "SQL Server 扩展属性 · 只读" : kind == .sqlite ? "SQLite 不支持表注释" : readOnly ? "只读连接" : "修改表注释后可在「SQL 预览」查看变更")
         case 6:
             do {
                 let sql = try changes()
@@ -248,11 +256,12 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
             let sql = try changes()
             guard !sql.isEmpty else { setHint("暂无待执行的变更"); return }
             let version = revision
+            let expected = kind == .sqlServer ? [sql] : splitSQL(sql)
             let query = page.app.launch(page.session,table.schema,sql:sql,title:"变更 · " + table.name)
             query.setNote("检查变更后按 ⇧⌘ Return 运行全部  ·  此操作将修改表结构")
             query.afterExecution = { [weak self, weak query] statements in
                 guard let self, let source = self.page, self.revision == version,
-                      query?.schema == self.table.schema, statements == splitSQL(sql) else { return }
+                      query?.schema == self.table.schema, statements == expected else { return }
                 source.dirty = false
                 self.reload()
                 query?.afterExecution = nil

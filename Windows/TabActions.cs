@@ -159,7 +159,7 @@ internal sealed partial class MainForm
         }
 
         private void UpdateTitle(object? sender, EventArgs e)
-            => Text = $"{page.Text.Replace("&&", "&")}  ·  {page.Db.Profile.Name} / {page.Target.Schema}";
+            => Text = $"{page.Text.Replace("&&", "&")}  ·  {PageStyle.Label(page.Db.Profile)} / {page.Target.Schema}";
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keys)
         {

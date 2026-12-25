@@ -217,9 +217,9 @@ final class Inspector: NSView {
         let image = relation.view ? icon("square.on.square.fill", Ink.teal, 23) : icon("tablecells.fill", Ink.blue, 23)
         let name = value(relation.name)
         name.font = .systemFont(ofSize: 16, weight: .semibold)
-        var views: [NSView] = [row([image.width(30), name], 9), line(), pair("连接", profile.name)]
-        if profile.kind == .postgres && !profile.database.isEmpty { views.append(pair("数据库", profile.database)) }
-        views.append(pair(profile.kind == .postgres ? "模式" : "数据库", relation.schema))
+        var views: [NSView] = [row([image.width(30), name], 9), line(), pair("连接", profile.displayName)]
+        if (profile.kind == .postgres || profile.kind == .sqlServer) && !profile.database.isEmpty { views.append(pair("数据库", profile.database)) }
+        views.append(pair(profile.kind == .postgres || profile.kind == .sqlServer ? "模式" : "数据库", relation.schema))
         let comment = fields.first(where: { $0.0 == "注释" })?.1 ?? relation.comment
         if !comment.isEmpty { views.append(pair("注释",comment)) }
         views.append(line())
