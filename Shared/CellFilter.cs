@@ -13,7 +13,9 @@ internal static class CellFilter
         if (fields != null && fields.Rows.Count == row.Table.Columns.Count &&
             fields.Rows[index][0] as string != column.ColumnName)
             throw new ArgumentException("字段名称与表定义不一致，请刷新或手动输入筛选条件。");
-        if (DbSession.RowOmitted(row) || column.ExtendedProperties["Binary"] is true)
+        var storage = kind == DbKind.SQLite ? DbSession.StorageAt(column, row.Table.Rows.IndexOf(row)) : SqliteStorage.Text;
+        if (DbSession.RowOmitted(row) || (kind == DbKind.SQLite ? storage == SqliteStorage.Blob :
+            column.ExtendedProperties["Binary"] is true))
             throw new ArgumentException("无法从省略数据或二进制字段生成筛选条件。");
         string name = Transfer.Identifier(kind, column.ColumnName);
         if (name.Any(char.IsControl)) throw new ArgumentException("字段名称包含控制字符，请改用 SQL 查询。");
@@ -24,7 +26,7 @@ internal static class CellFilter
             string value = (string)row[index];
             if (value.Length > 8192 || value.Any(char.IsControl))
                 throw new ArgumentException("当前单元格过长或包含控制字符，请在查询页中筛选。");
-            string literal = Transfer.Literal(kind, value);
+            string literal = Transfer.Literal(kind, value, storage);
             expression = exclude ? $"({name} <> {literal} OR {name} IS NULL)" : $"{name} = {literal}";
         }
         string result = string.IsNullOrWhiteSpace(previous) ? expression : $"({previous.Trim()}) AND {expression}";

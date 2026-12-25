@@ -28,6 +28,7 @@ private enum ExportStyle: String {
                 let keep = result.columns.indices.filter { !generated.contains(result.columns[$0]) }
                 source.columns = keep.map { result.columns[$0] }
                 source.rows = result.rows.map { row in keep.map { row[$0] } }
+                source.sqliteTypes = result.sqliteTypes.map { row in keep.map { row[$0] } }
             }
             let lines = try Transfer.inserts(source, table: target, kind: kind)
             bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
@@ -105,7 +106,7 @@ extension Console {
             }
         }
         var styles: [ExportStyle] = [.spreadsheet, .raw, .json]
-        if kind != .sqlServer, let table, !table.view, !snapshot.rows.isEmpty, !binary, !includesPlaceholder,
+        if kind != .sqlServer, let table, !table.view, !snapshot.truncated, !snapshot.rows.isEmpty, !binary, !includesPlaceholder,
            snapshot.columns.allSatisfy({ name in fields.contains { $0.name == name } }) {
             styles.append(.inserts)
         }

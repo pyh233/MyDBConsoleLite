@@ -15,10 +15,20 @@ internal static class Transfer
         return quote + name.Replace(quote, quote + quote) + quote;
     }
 
-    internal static string Literal(DbKind kind, string text)
+    internal static string Literal(DbKind kind, string text, SqliteStorage storage = SqliteStorage.Text)
     {
+        if (kind == DbKind.SQLite && storage is SqliteStorage.Integer or SqliteStorage.Real)
+        {
+            object number = DbSession.SqliteValue(storage, text);
+            if (number is long integer) return integer.ToString(CultureInfo.InvariantCulture);
+            double value = (double)number;
+            if (double.IsInfinity(value)) return value < 0 ? "-1e999" : "1e999";
+            string literal = value.ToString("R", CultureInfo.InvariantCulture);
+            return literal.IndexOfAny(['.', 'E']) < 0 ? literal + ".0" : literal;
+        }
         if (kind == DbKind.MySql && (text.Contains('\\') || text.Contains('\0')))
-            return $"CONVERT(X'{Convert.ToHexString(Encoding.UTF8.GetBytes(text))}' USING utf8mb4)";
+            // A string literal follows the destination column's collation, unlike CONVERT.
+            return $"_utf8mb4 X'{Convert.ToHexString(Encoding.UTF8.GetBytes(text))}'";
         if (kind == DbKind.SQLite && text.Contains('\0'))
             return $"CAST(X'{Convert.ToHexString(Encoding.UTF8.GetBytes(text))}' AS TEXT)";
         if (kind == DbKind.PostgreSql && text.Contains('\\'))
@@ -68,16 +78,20 @@ internal static class Transfer
         foreach (DataRowView row in data.DefaultView)
         {
             ct.ThrowIfCancellationRequested();
+            int? sourceIndex = null;
             string Field(DataColumn column)
             {
                 if (row.Row[column] is not string text) return "NULL";
-                if (column.ExtendedProperties["Binary"] is true)
+                // The exported DataView may be sorted or filtered.
+                var storage = kind == DbKind.SQLite
+                    ? DbSession.StorageAt(column, sourceIndex ??= data.Rows.IndexOf(row.Row)) : SqliteStorage.Text;
+                if (kind == DbKind.SQLite ? storage == SqliteStorage.Blob : column.ExtendedProperties["Binary"] is true)
                 {
-                    if (!text.StartsWith("0x") || !text[2..].All(Uri.IsHexDigit))
+                    if (!text.StartsWith("0x") || text.Length % 2 != 0 || text.AsSpan(2).ContainsAnyExcept("0123456789abcdefABCDEF"))
                         throw new InvalidOperationException("此列包含混合的二进制和文本值，无法安全导出 SQL。");
                     return "X'" + text[2..] + "'";
                 }
-                return Literal(kind, text);
+                return Literal(kind, text, storage);
             }
             writer.Write(header);
             writer.Write(string.Join(", ", columns.Select(Field)));

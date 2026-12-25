@@ -14,6 +14,9 @@ internal sealed partial class MainWindow
     private IEnumerable<TabItem> SessionTabs() => tabs.Items.OfType<TabItem>()
         .Concat(detached.Where(entry => entry.Value.Session == db).Select(entry => entry.Key));
 
+    private IEnumerable<TabItem> AllTabs() => tabs.Items.OfType<TabItem>()
+        .Concat(background.Values.SelectMany(w => w.Tabs)).Concat(detached.Keys);
+
     private DbSession? SessionOf(TabItem tab)
     {
         if (detached.TryGetValue(tab, out var child)) return child.Session;
@@ -28,8 +31,7 @@ internal sealed partial class MainWindow
         if (closed || switching) return;
         long total = 0;
         var candidates = new List<TablePage>();
-        var all = tabs.Items.OfType<TabItem>().Concat(background.Values.SelectMany(w => w.Tabs)).Concat(detached.Keys);
-        foreach (var tab in all)
+        foreach (var tab in AllTabs())
         {
             switch (tab.Content)
             {

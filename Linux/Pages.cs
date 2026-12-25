@@ -35,11 +35,40 @@ internal static class PageUi
         return button;
     }
 
-    internal static ComboBox Picker(int width, params string[] options) => new()
+    private static readonly IBrush Selected = Brush.Parse("#DDEBFF");
+
+    internal static void Flat(Button button)
+    {
+        button.Background = Brushes.Transparent;
+        button.BorderThickness = new Thickness(0);
+        button.CornerRadius = new CornerRadius(5);
+        button.Padding = new Thickness(7, 4);
+        button.HorizontalContentAlignment = HorizontalAlignment.Center;
+        if (!button.IsSet(Avalonia.Controls.Button.ForegroundProperty)) button.Foreground = Ink;
+    }
+
+    internal static void Select(Button button, bool selected)
+    {
+        button.Background = selected ? Selected : Brushes.Transparent;
+        button.Foreground = selected ? Blue : Ink;
+        button.FontWeight = selected ? FontWeight.SemiBold : FontWeight.Normal;
+    }
+
+    internal static ComboBox StylePicker(ComboBox picker)
+    {
+        picker.Background = Brushes.White;
+        picker.BorderBrush = Line;
+        picker.CornerRadius = new CornerRadius(5);
+        picker.MinHeight = 29;
+        picker.FontSize = 13;
+        return picker;
+    }
+
+    internal static ComboBox Picker(int width, params string[] options) => StylePicker(new ComboBox
     {
         ItemsSource = options, SelectedIndex = options.Length > 0 ? 0 : -1,
-        Width = width, VerticalAlignment = VerticalAlignment.Center, FontSize = 13
-    };
+        Width = width, VerticalAlignment = VerticalAlignment.Center
+    });
 
     internal static TextBlock Label(string text = "") => new()
     {
@@ -47,17 +76,22 @@ internal static class PageUi
         VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0)
     };
 
+    internal static Border Strip(Control content) => new()
+    {
+        Background = Light, BorderBrush = Line, BorderThickness = new Thickness(0, 0, 0, 1),
+        Padding = new Thickness(9, 5), Child = content
+    };
+
     internal static Border Bar(TextBlock status, params Control[] controls)
     {
-        var actions = new WrapPanel { ItemSpacing = 5, LineSpacing = 4, Margin = new Thickness(0, 0, 6, 0) };
-        foreach (var item in controls) actions.Children.Add(item);
-        DockPanel.SetDock(actions, Dock.Left);
-        return new Border
+        var actions = new WrapPanel { ItemSpacing = 4, LineSpacing = 3 };
+        foreach (var item in controls)
         {
-            Background = Light, BorderBrush = Line, BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(9, 6),
-            Child = new DockPanel { Children = { actions, status } }
-        };
+            if (item is Button button && !button.Classes.Contains("accent")) Flat(button);
+            actions.Children.Add(item);
+        }
+        actions.Children.Add(status);
+        return Strip(actions);
     }
 
     internal static Grid Rows(string heights, params Control[] controls)
@@ -83,8 +117,59 @@ internal static class PageUi
     }
 }
 
+internal static class FileOutput
+{
+    // Never truncate a previous export before formatting and flushing the new one.
+    internal static async Task WriteAsync(IStorageFile file, Action<Stream> write)
+    {
+        string? path = file.TryGetLocalPath();
+        if (path != null && File.Exists(path))
+        {
+            path = File.ResolveLinkTarget(path, true)?.FullName ?? path;
+            if (new FileInfo(path).IsReadOnly) throw new UnauthorizedAccessException("目标文件为只读，请另选文件。");
+        }
+        string folder = path == null ? Path.GetTempPath() : Path.GetDirectoryName(path)!;
+        string temp = Path.Combine(folder, Path.GetRandomFileName());
+        bool replace = File.Exists(path);
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        bool created = false;
+        try
+        {
+            await using (var stream = new FileStream(temp, options))
+            {
+                created = true;
+                await Task.Run(() => { write(stream); stream.Flush(true); });
+                if (path == null)
+                {
+                    // A virtual storage provider may expose streams only.
+                    stream.Position = 0;
+                    await using var output = await file.OpenWriteAsync();
+                    if (output.CanSeek) output.SetLength(0);
+                    await stream.CopyToAsync(output);
+                    return;
+                }
+            }
+            File.Move(temp, path, replace);
+            created = false;
+        }
+        finally { if (created) File.Delete(temp); }
+    }
+}
+
 internal static class ResultsGrid
 {
+    private static readonly IBrush Stripe = Brush.Parse("#F8FAFD");
+    private static readonly IBrush Hover = Brush.Parse("#EDF5FF");
+    private static readonly IBrush Selected = Brush.Parse("#DCEBFF");
+    private static readonly IBrush SelectedHover = Brush.Parse("#CDE3FF");
+
+    private sealed class ResultColumn(int width) : DataGridTemplateColumn
+    {
+        internal readonly int ContentWidth = width;
+        internal int AssignedWidth = width;
+    }
+
     public static DataGrid Create()
     {
         var grid = new DataGrid
@@ -96,9 +181,25 @@ internal static class ResultsGrid
             GridLinesVisibility = DataGridGridLinesVisibility.All, Background = Brushes.White,
             BorderThickness = new Thickness(0), Foreground = PageUi.Ink, FontSize = 13
         };
+        // Keep the Fluent theme's selection overlay visible above recycled, striped rows.
+        grid.Resources["DataGridGridLinesBrush"] = PageUi.Line;
+        grid.Resources["DataGridColumnHeaderBackgroundBrush"] = PageUi.Light;
+        grid.Resources["DataGridCellFocusVisualPrimaryBrush"] = PageUi.Blue;
+        grid.Resources["DataGridRowHoveredBackgroundColor"] = Hover;
+        foreach (var state in new[] { "", "Unfocused", "Hovered", "HoveredUnfocused" })
+        {
+            grid.Resources[$"DataGridRowSelected{state}BackgroundBrush"] = state.StartsWith("Hovered", StringComparison.Ordinal) ? SelectedHover : Selected;
+            grid.Resources[$"DataGridRowSelected{state}BackgroundOpacity"] = 1d;
+        }
+        grid.SizeChanged += (_, e) =>
+        {
+            if (e.PreviousSize.Width != e.NewSize.Width) FitColumns(grid);
+        };
         grid.LoadingRow += (_, e) =>
         {
             long offset = grid.Tag is int value ? value : 0;
+            e.Row.Background = (e.Row.Index & 1) == 0 ? Brushes.White : Stripe;
+            e.Row.Foreground = PageUi.Muted;
             e.Row.Header = (offset + e.Row.Index + 1).ToString();
         };
         grid.AddHandler(InputElement.KeyDownEvent, async (_, e) =>
@@ -124,6 +225,7 @@ internal static class ResultsGrid
         grid.ItemsSource = null;
         grid.Columns.Clear();
         grid.Tag = offset;
+        grid.RowHeaderWidth = Math.Max(54, Width(((long)offset + data.Rows.Count).ToString()) + 20);
         var metadata = new Dictionary<string, (string Type, string Comment)>(StringComparer.Ordinal);
         if (fields is { Columns.Count: >= 3 })
             foreach (DataRow row in fields.Rows)
@@ -142,8 +244,9 @@ internal static class ResultsGrid
                 if (detail.Type.Length > 0) type = detail.Type;
                 comment = detail.Comment;
             }
-            var header = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var header = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
             var title = PageUi.Label(field.Caption);
+            title.Margin = default;
             title.FontWeight = FontWeight.SemiBold;
             title.Foreground = PageUi.Ink;
             header.Children.Add(title);
@@ -151,20 +254,24 @@ internal static class ResultsGrid
             {
                 detailed = true;
                 var info = PageUi.Label(type);
-                info.Foreground = PageUi.Blue;
+                info.Margin = default;
+                info.Foreground = PageUi.Muted;
                 info.FontSize = 12;
                 header.Children.Add(info);
             }
             ToolTip.SetTip(header, string.Join("\n", new[] { field.Caption, type, comment }.Where(s => s.Length > 0)));
-            int width = Math.Max(Width(field.Caption), Width(type));
+            // The Fluent header reserves space for its sort indicator even on read-only results.
+            int width = Math.Max(Width(field.Caption), Width(type)) + 52;
             for (int i = 0; i < Math.Min(20, data.Rows.Count); i++)
-                width = Math.Max(width, Width($"{data.Rows[i][index]}"));
+                width = Math.Max(width, Width($"{data.Rows[i][index]}") + 26);
             bool numeric = type.Split('(', ' ', '[')[0].ToUpperInvariant() is
-                "INT" or "INT2" or "INT4" or "INT8" or "INTEGER" or "BIGINT" or "TINYINT" or "SMALLINT" or
-                "MEDIUMINT" or "NUMERIC" or "DECIMAL" or "REAL" or "FLOAT" or "DOUBLE" or "MONEY";
-            grid.Columns.Add(new DataGridTemplateColumn
+                "INT" or "INT2" or "INT4" or "INT8" or "INT16" or "INT32" or "INT64" or "INTEGER" or
+                "BIGINT" or "TINYINT" or "SMALLINT" or "MEDIUMINT" or "FLOAT" or "FLOAT4" or "FLOAT8" or
+                "DECIMAL" or "REAL" or "MONEY" or "NUMERIC" or "DOUBLE" or "NUMBER" or "SERIAL" or "BIGSERIAL";
+            width = Math.Clamp(width, 94, 350);
+            grid.Columns.Add(new ResultColumn(width)
             {
-                Header = header, Width = new DataGridLength(Math.Clamp(width + 34, 86, 350)),
+                Header = header, Width = new DataGridLength(width),
                 CellTemplate = new FuncDataTemplate<DataRow>((row, _) =>
                 {
                     object value = row[index];
@@ -172,7 +279,7 @@ internal static class ResultsGrid
                     string text = missing ? "NULL" : $"{value}";
                     var cell = PageUi.Label(text.Length > 512 ? text[..512] + "…" : text);
                     if (cellIndex != null) cell.Tag = cellIndex;
-                    cell.Margin = new Thickness(10, 0);
+                    cell.Margin = new Thickness(12, 0);
                     cell.TextAlignment = numeric && !missing ? TextAlignment.Right : TextAlignment.Left;
                     cell.Foreground = missing ? PageUi.Muted : PageUi.Ink;
                     if (text.Length > 18) ToolTip.SetTip(cell, cell.Text);
@@ -181,7 +288,29 @@ internal static class ResultsGrid
             });
         }
         grid.ColumnHeaderHeight = detailed ? 51 : 35;
+        FitColumns(grid);
         grid.ItemsSource = data.Rows.Cast<DataRow>().ToArray();
+    }
+
+    private static void FitColumns(DataGrid grid)
+    {
+        if (grid.Columns.Count == 0 || grid.Bounds.Width <= 0) return;
+        double spare = grid.Bounds.Width - grid.RowHeaderWidth;
+        bool expanded = grid.Columns[0] is ResultColumn first && first.AssignedWidth > first.ContentWidth;
+        foreach (var column in grid.Columns)
+        {
+            // A user resized a column. Leave their layout intact until the next result.
+            if (column is not ResultColumn c || c.Width.Value != c.AssignedWidth) return;
+            spare -= c.ContentWidth;
+            if (spare <= 0 && !expanded) return;
+        }
+        int extra = (int)Math.Clamp(spare / grid.Columns.Count, 0, 72);
+        foreach (ResultColumn c in grid.Columns)
+        {
+            if (c.AssignedWidth == c.ContentWidth + extra) continue;
+            c.AssignedWidth = c.ContentWidth + extra;
+            c.Width = new DataGridLength(c.AssignedWidth);
+        }
     }
 
     private static int Width(string text)
@@ -211,9 +340,7 @@ internal static class ResultsGrid
             FileTypeChoices = [new FilePickerFileType($"{format} 文件") { Patterns = ["*." + extension] }]
         });
         if (file == null) return;
-        await using var stream = await file.OpenWriteAsync();
-        if (stream.CanSeek) stream.SetLength(0);
-        await Task.Run(() =>
+        await FileOutput.WriteAsync(file, stream =>
         {
             if (format == "JSON") Transfer.WriteJson(stream, data);
             else if (format == "SQL") Transfer.WriteSql(stream, data, kind, table, fields);
@@ -326,6 +453,12 @@ internal sealed class QueryPage : UserControl
     private readonly Button stop = PageUi.Button("停止", "取消查询  Esc", PageUi.Red);
     private readonly ComboBox limit = PageUi.Picker(110, Limits.Select(n => $"{n:N0} 行").ToArray());
     private readonly ComboBox selector = PageUi.Picker(124);
+    private readonly StackPanel resultLabel = new()
+    {
+        Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Spacing = 6,
+        Children = { ToolbarIcon.Table.Make(), new TextBlock { Text = "查询结果", Foreground = PageUi.Ink,
+            FontWeight = FontWeight.SemiBold, FontSize = 13 } }
+    };
     private readonly ResultsPane pane;
     private readonly Button explain = PageUi.Button("执行计划", "查看 SELECT 或 WITH 的执行计划");
     private List<DbResult> results = [];
@@ -364,7 +497,14 @@ internal sealed class QueryPage : UserControl
         limit.SelectedIndex = 1;
         ToolTip.SetTip(limit, "每个结果集最多显示的记录数");
         selector.SelectionChanged += (_, _) => DisplayResult();
+        ToolbarIcon.Run.Attach(run);
         run.Classes.Add("accent");
+        run.Resources["AccentButtonBackground"] = PageUi.Green;
+        run.Resources["AccentButtonBackgroundPointerOver"] = Brush.Parse("#09683F");
+        run.Resources["AccentButtonBackgroundPressed"] = Brush.Parse("#085634");
+        run.Foreground = Brushes.White;
+        run.Padding = new Thickness(12, 4);
+        ToolbarIcon.Stop.Attach(stop);
         run.Click += async (_, _) => await RunAsync();
         stop.Click += (_, _) => Stop();
         stop.IsEnabled = false;
@@ -374,6 +514,24 @@ internal sealed class QueryPage : UserControl
         explain.Click += async (_, _) => await RunAsync(true);
         var history = PageUi.Button("历史", "查看本次连接中当前库的执行历史");
         history.Click += async (_, _) => await HistoryAsync();
+        ToolbarIcon.History.Attach(history);
+        ToolbarIcon.Format.Attach(format);
+        ToolbarIcon.Plan.Attach(explain);
+        ToolbarIcon.Find.Attach(pane.Find);
+        ToolbarIcon.Export.Attach(pane.Export);
+        var resultTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4,
+            Children = { pane.Find, pane.Format, pane.Export } };
+        var resultBar = PageUi.Columns("Auto,*,Auto", new Grid { Children = { resultLabel, selector } },
+            pane.Status, resultTools);
+        resultBar.RowDefinitions = new RowDefinitions("Auto,Auto");
+        resultBar.SizeChanged += (_, e) =>
+        {
+            bool compact = e.NewSize.Width < 540;
+            Grid.SetRow(resultTools, compact ? 1 : 0);
+            Grid.SetColumn(resultTools, compact ? 0 : 2);
+            Grid.SetColumnSpan(resultTools, compact ? 3 : 1);
+            resultBar.RowSpacing = compact ? 4 : 0;
+        };
         var context = PageUi.Label();
         ProfileLabels.Set(context, db.Profile, ProfileLabels.Location(db.Profile, schema));
         editor.MinHeight = 70;
@@ -385,7 +543,7 @@ internal sealed class QueryPage : UserControl
                 ResizeDirection = GridResizeDirection.Rows, Background = PageUi.Line,
                 HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch
             },
-            PageUi.Bar(pane.Status, selector, pane.Find, pane.Format, pane.Export), pane.FindBar, pane);
+            PageUi.Strip(resultBar), pane.FindBar, pane);
         Message("按 Ctrl+Enter 运行选中的 SQL。未选中内容时运行全文。" + (db.Profile.Kind == DbKind.SqlServer
             ? "\nSQL Server 导航中的架构仅用于浏览。请在 SQL 中明确指定架构，例如 [dbo].[表名]。"
             : ""), "就绪");
@@ -468,7 +626,7 @@ internal sealed class QueryPage : UserControl
         {
             if (plan) sql = SqlTools.Explain(db.Profile.Kind, sql);
             var check = SqlEditor.Inspect(sql, db.Profile.Kind);
-            if (!check.HasStatement) { pane.Summary("没有可运行的 SQL"); return; }
+            if (!check.HasStatement) { Message("请输入或选中 SQL 后再运行。", "没有可运行的 SQL"); return; }
             if (check.NeedsConfirmation)
             {
                 if (db.Profile.ReadOnly)
@@ -494,7 +652,8 @@ internal sealed class QueryPage : UserControl
             if (results.Count == 0) { Message("执行成功", duration); return; }
             selector.ItemsSource = Enumerable.Range(1, results.Count).Select(i => $"结果 {i} / {results.Count}").ToArray();
             selector.IsEnabled = results.Count > 1;
-            selector.IsVisible = true;
+            selector.IsVisible = results.Count > 1;
+            resultLabel.IsVisible = !selector.IsVisible;
             selector.SelectedIndex = 0;
         }
         catch (Exception error)
@@ -516,6 +675,7 @@ internal sealed class QueryPage : UserControl
         results = [];
         selector.ItemsSource = null;
         selector.IsVisible = false;
+        resultLabel.IsVisible = true;
         pane.Message(value, status, error);
     }
 
@@ -610,7 +770,15 @@ internal sealed partial class TablePage : UserControl
         var apply = PageUi.Button("筛选", "应用 WHERE 条件");
         var clear = PageUi.Button("清除", "清除已应用的筛选");
         var mutations = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-        foreach (var action in new[] { add, edit, duplicate, delete, import }) mutations.Children.Add(action);
+        foreach (var action in new[] { add, edit, duplicate, delete, import })
+        {
+            PageUi.Flat(action);
+            mutations.Children.Add(action);
+        }
+        PageUi.Flat(apply);
+        PageUi.Flat(clear);
+        filter.BorderBrush = PageUi.Line;
+        filter.CornerRadius = new CornerRadius(5);
         mutations.IsVisible = CanWriteRows;
         operations = PageUi.Columns("*,Auto,Auto,Auto", filter, apply, clear, mutations);
         operations.Margin = new Thickness(9, 5);
@@ -701,7 +869,7 @@ internal sealed partial class TablePage : UserControl
     {
         for (int i = 0; i < tabs.Length; i++)
         {
-            tabs[i].Classes.Set("accent", (int)mode == i);
+            PageUi.Select(tabs[i], (int)mode == i);
             tabs[i].IsEnabled = !IsRunning;
         }
         operations.IsVisible = mode == Tab.Data;

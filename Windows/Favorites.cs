@@ -30,10 +30,9 @@ internal sealed partial class MainForm
 
     private ToolStripDropDownButton FavoriteMenu()
     {
-        var menu = new ToolStripDropDownButton("★ 收藏夹")
+        var menu = new ToolStripDropDownButton("收藏夹", Icons.Get(Glyph.Star))
         {
-            ForeColor = PageStyle.Blue, ToolTipText = "打开已收藏的表、视图或查询",
-            DisplayStyle = ToolStripItemDisplayStyle.Text, Padding = new Padding(6, 2, 6, 2)
+            ToolTipText = "打开已收藏的表、视图或查询", ShowDropDownArrow = false
         };
         menu.DropDownItems.Add("尚无收藏");
         menu.DropDownOpening += (_, _) =>

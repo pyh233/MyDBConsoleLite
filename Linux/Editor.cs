@@ -26,6 +26,8 @@ internal static class SqlEditor
         TRUE TRUNCATE UNION UNIQUE UNSIGNED UPDATE USE USING UUID VACUUM VALUES VARBINARY VARCHAR VARCHAR2
         VARYING VIEW VIRTUAL WHEN WHERE WHILE WINDOW WITH WITHOUT YEAR ZONE
         DATETIME2 DATETIMEOFFSET EXEC GO NCHAR OUTPUT STRICT TOP UNLOGGED UNIQUEIDENTIFIER
+        """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> Functions = new("""
         ABS AVG COALESCE CONCAT COUNT DATE_FORMAT DENSE_RANK FORMAT GROUP_CONCAT IFNULL JSON_EXTRACT
         LAG LEAD LENGTH LOWER MAX MIN NOW NULLIF RANK ROUND ROW_NUMBER STRFTIME SUBSTR SUBSTRING SUM TRIM UPPER
         """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
@@ -37,7 +39,7 @@ internal static class SqlEditor
     {
         var editor = new TextEditor
         {
-            FontFamily = new FontFamily("DejaVu Sans Mono, Liberation Mono, Noto Sans Mono CJK SC, monospace"),
+            FontFamily = new FontFamily("DejaVu Sans Mono, Liberation Mono, Noto Sans Mono CJK SC, Menlo, monospace"),
             FontSize = 14,
             ShowLineNumbers = true,
             LineNumbersForeground = Brush.Parse("#8190A3"),
@@ -47,6 +49,7 @@ internal static class SqlEditor
             IsReadOnly = readOnly,
             SyntaxHighlighting = Highlighting(dialect)
         };
+        editor.TextArea.TextView.Margin = new Thickness(8, 0, 0, 0);
         editor.Options.ConvertTabsToSpaces = true;
         editor.Options.IndentationSize = 4;
         return editor;
@@ -57,6 +60,7 @@ internal static class SqlEditor
     {
         if (Definitions.TryGetValue(dialect, out var definition)) return definition;
         string words = string.Concat(Keywords.Select(w => $"<Word>{w}</Word>"));
+        string functions = string.Concat(Functions.Select(w => $"<Word>{w}</Word>"));
         string mysql = dialect == DbKind.MySql
             ? """<Span color="Comment"><Begin>\#</Begin></Span>""" : "";
         string brackets = dialect is DbKind.SqlServer or DbKind.SQLite
@@ -65,7 +69,8 @@ internal static class SqlEditor
             <SyntaxDefinition name="SQL" xmlns="http://icsharpcode.net/sharpdevelop/syntaxdefinition/2008">
               <Color name="Comment" foreground="#758299"/>
               <Color name="String" foreground="#BE3948"/>
-              <Color name="Number" foreground="#087E50"/>
+              <Color name="Number" foreground="#087E66"/>
+              <Color name="Function" foreground="#7044BA"/>
               <Color name="Keyword" foreground="#145FD2" fontWeight="bold"/>
               <RuleSet ignoreCase="true">
                 <Span color="Comment"><Begin>--</Begin></Span>
@@ -77,6 +82,7 @@ internal static class SqlEditor
                 <Span begin="`" end="`"/>
                 <Rule color="Number">(?&lt;!\w)(?:0x[\da-f]+|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\b</Rule>
                 <Keywords color="Keyword">{{words}}</Keywords>
+                <Keywords color="Function">{{functions}}</Keywords>
               </RuleSet>
             </SyntaxDefinition>
             """;

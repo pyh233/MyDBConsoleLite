@@ -61,7 +61,6 @@ internal sealed partial class MainForm
         name.TextBox.PlaceholderText = "留空时根据第一个字段生成";
         var unique = PageStyle.Button("唯一索引", "要求索引键值唯一", PageStyle.Blue);
         unique.CheckOnClick = true;
-        unique.CheckedChanged += (_, _) => unique.ForeColor = unique.Checked ? Color.White : PageStyle.Blue;
         var preview = PageStyle.Button("生成 SQL →", "在查询页查看并手动运行", PageStyle.Green);
         preview.Alignment = ToolStripItemAlignment.Right;
         preview.Click += (_, _) =>
@@ -113,7 +112,7 @@ internal sealed partial class MainForm
             Size = dialog.ClientSize, SplitterDistance = 230, BackColor = PageStyle.Line };
         split.Panel1.Controls.Add(grid);
         split.Panel2.Controls.Add(code);
-        var open = PageStyle.Button("打开查询", "在新标签页中打开，不运行 SQL", PageStyle.Blue);
+        var open = PageStyle.Button("打开查询", "在新标签页中打开，不运行 SQL", PageStyle.Blue, Glyph.Open);
         var bar = PageStyle.Bar(open, new ToolStripLabel("仅保留本次连接中最近的成功查询，最多 100 条、合计 52 万字符，断开后清空。"));
         open.Click += (_, _) => dialog.DialogResult = DialogResult.OK;
         grid.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0) dialog.DialogResult = DialogResult.OK; };

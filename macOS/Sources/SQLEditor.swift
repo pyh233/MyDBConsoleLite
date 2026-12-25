@@ -39,7 +39,7 @@ struct SQLToken {
 }
 
 /// UTF-16 keeps offsets identical to NSTextView selections, including non-BMP identifiers.
-func lexSQL(_ source: String, visit: (SQLToken) -> Void) {
+func lexSQL(_ source: String, dialect: DBKind? = nil, visit: (SQLToken) -> Void) {
     let data = Array(source.utf16)
     let n = data.count
     var i = 0
@@ -83,7 +83,7 @@ func lexSQL(_ source: String, visit: (SQLToken) -> Void) {
                     i += 1
                     if at(i) != close { break }
                     i += 1
-                } else if data[i] == 92 && c != 91 && i + 1 < n {
+                } else if data[i] == 92 && c != 91 && dialect != .sqlite && i + 1 < n {
                     i += 2
                 } else { i += 1 }
             }
@@ -144,7 +144,7 @@ func lexSQL(_ source: String, visit: (SQLToken) -> Void) {
     }
 }
 
-private func sqlRanges(_ sql: String) -> [NSRange] {
+private func sqlRanges(_ sql: String, dialect: DBKind?) -> [NSRange] {
     var ranges: [NSRange] = []
     var first: Int?, end = 0, hasCode = false
     var creates = false, trigger = false, depth = 0
@@ -156,7 +156,7 @@ private func sqlRanges(_ sql: String) -> [NSRange] {
         trigger = false
         depth = 0
     }
-    lexSQL(sql) { token in
+    lexSQL(sql, dialect: dialect) { token in
         if token.kind == .directive || (token.kind == .delimiter && depth == 0) { finish(); return }
         if first == nil { first = token.range.location }
         end = NSMaxRange(token.range)
@@ -178,14 +178,14 @@ private func sqlRanges(_ sql: String) -> [NSRange] {
     return ranges
 }
 
-func splitSQL(_ sql: String) -> [String] {
+func splitSQL(_ sql: String, dialect: DBKind? = nil) -> [String] {
     let source = sql as NSString
-    return sqlRanges(sql).map { source.substring(with: $0) }
+    return sqlRanges(sql, dialect: dialect).map { source.substring(with: $0) }
 }
 
-private func currentSQL(_ sql: String, at caret: Int) -> String {
+private func currentSQL(_ sql: String, at caret: Int, dialect: DBKind?) -> String {
     let raw = sql as NSString
-    let ranges = sqlRanges(sql)
+    let ranges = sqlRanges(sql, dialect: dialect)
     var previous: NSRange?
     for range in ranges {
         if caret < range.location, let previous {
@@ -201,13 +201,13 @@ private func currentSQL(_ sql: String, at caret: Int) -> String {
     return previous.map { raw.substring(with: $0) } ?? ""
 }
 
-private func prettySQL(_ source: String) -> String {
+private func prettySQL(_ source: String, dialect: DBKind?) -> String {
     let raw = source as NSString
     var output = "", last = 0, nesting = 0, previous = "", lineBreak = false
     let main = Set(["SELECT", "FROM", "WHERE", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "VALUES", "RETURNING"])
     let sides = Set(["LEFT", "RIGHT", "FULL", "CROSS", "INNER", "NATURAL"])
     var tokens: [SQLToken] = []
-    lexSQL(source) { tokens.append($0) }
+    lexSQL(source, dialect: dialect) { tokens.append($0) }
     for (index, token) in tokens.enumerated() {
         let gap = raw.substring(with: NSRange(location: last, length: token.range.location - last))
         let value = raw.substring(with: token.range)
@@ -330,6 +330,7 @@ private final class SQLLineNumbers: NSView {
 
 final class SQLEditor: NSView, NSTextViewDelegate {
     var onRun: ((Bool) -> Void)?
+    var dialect: DBKind?
     var onChange: (() -> Void)?
     var relations: (() -> [Relation])?
     var lookup: ((String, String?, @escaping ([String]) -> Void) -> Void)?
@@ -352,7 +353,7 @@ final class SQLEditor: NSView, NSTextViewDelegate {
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             editor.scrollRangeToVisible(editor.selectedRange())
             numbers.updateLines()
-            highlightSQL(editor)
+            highlightSQL(editor, dialect: dialect)
         }
     }
 
@@ -438,10 +439,10 @@ final class SQLEditor: NSView, NSTextViewDelegate {
         let raw = text as NSString
         let selection = editor.selectedRange()
         if selection.length > 0 {
-            let selected = raw.substring(with: selection).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !selected.isEmpty { return selected }
+            // Even a whitespace-only selection must never expand to a statement or batch.
+            return raw.substring(with: selection).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return batch ? text : currentSQL(text, at: selection.location)
+        return batch ? text : currentSQL(text, at: selection.location, dialect: dialect)
     }
 
     var canFormat = true
@@ -452,7 +453,7 @@ final class SQLEditor: NSView, NSTextViewDelegate {
         let raw = text as NSString
         let range = selection.length > 0 ? selection : NSRange(location: 0, length: raw.length)
         let source = raw.substring(with: range)
-        let pretty = prettySQL(source)
+        let pretty = prettySQL(source, dialect: dialect)
         guard pretty != source else { return }
         editor.insertText(pretty, replacementRange: range)
         let length = (pretty as NSString).length
@@ -479,7 +480,7 @@ final class SQLEditor: NSView, NSTextViewDelegate {
             $0.isLetter || $0.isNumber || $0 == "_"
         }.reversed()) : nil
         let source = text
-        lookup(currentSQL(source, at: range.location), qualifier) { [weak self] fields in
+        lookup(currentSQL(source, at: range.location, dialect: dialect), qualifier) { [weak self] fields in
             guard let self, self.window?.firstResponder === self.editor,
                   self.editor.selectedRange() == range, self.text == source else { return }
             self.fieldNames = fields
@@ -526,7 +527,7 @@ final class SQLEditor: NSView, NSTextViewDelegate {
         numbers.updateLines()
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            if let self { highlightSQL(self.editor) }
+            if let self { highlightSQL(self.editor, dialect: self.dialect) }
         }
         pending = work
         // Let AppKit finish the current edit before updating text attributes.
@@ -563,7 +564,7 @@ private enum SQLInk {
     static let comment = NSColor(srgbRed: 0.46, green: 0.48, blue: 0.51, alpha: 1)
 }
 
-private func applySQLStyle(_ text: NSMutableAttributedString, font: NSFont) {
+private func applySQLStyle(_ text: NSMutableAttributedString, font: NSFont, dialect: DBKind? = nil) {
     let range = NSRange(location: 0, length: text.length)
     guard range.length > 0 else { return }
     // Font changes affect layout and must be applied to text storage. Preserve
@@ -573,7 +574,7 @@ private func applySQLStyle(_ text: NSMutableAttributedString, font: NSFont) {
     text.addAttributes([.font: font, .foregroundColor: SQLInk.text], range: range)
     let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
     var qualifiedName = false
-    lexSQL(text.string) { token in
+    lexSQL(text.string, dialect: dialect) { token in
         defer { qualifiedName = token.word == "." }
         let color: NSColor
         switch token.kind {
@@ -595,13 +596,13 @@ func attributedSQL(_ source: String, font: NSFont) -> NSAttributedString {
     return text
 }
 
-func highlightSQL(_ editor: NSTextView) {
+func highlightSQL(_ editor: NSTextView, dialect: DBKind? = nil) {
     guard !editor.hasMarkedText(), let text = editor.textStorage else { return }
     let current = editor.font ?? editor.typingAttributes[.font] as? NSFont
     let regular = NSFont.monospacedSystemFont(ofSize: current?.pointSize ?? 13, weight: .regular)
     // Bound the cost of re-lexing large user scripts on every keystroke.
     if !editor.isEditable || text.length <= 350_000 {
-        applySQLStyle(text, font: regular)
+        applySQLStyle(text, font: regular, dialect: dialect)
     }
     editor.typingAttributes[.font] = regular
     editor.typingAttributes[.foregroundColor] = SQLInk.text

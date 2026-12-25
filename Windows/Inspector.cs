@@ -16,8 +16,8 @@ internal sealed class Inspector : UserControl
     };
     private readonly ToolStripButton info = PageStyle.Button("信息", "对象信息", PageStyle.Blue);
     private readonly ToolStripButton ddl = PageStyle.Button("DDL", "查看定义", PageStyle.Blue);
-    private readonly ToolStripButton copy = PageStyle.Button("复制", "复制 DDL", PageStyle.Blue);
-    private readonly ToolStripButton refresh = PageStyle.Button("刷新", "刷新对象信息", PageStyle.Blue);
+    private readonly ToolStripButton copy = PageStyle.Button("复制", "复制 DDL", PageStyle.Blue, Glyph.Copy);
+    private readonly ToolStripButton refresh = PageStyle.Button("刷新", "刷新对象信息", PageStyle.Blue, Glyph.Refresh);
     private readonly ToolStrip toolbar;
     private CancellationTokenSource? reading;
     private DbSession? session;
@@ -30,6 +30,7 @@ internal sealed class Inspector : UserControl
         BackColor = Color.White;
         var hide = PageStyle.Button("×", "关闭查看面板", PageStyle.Muted);
         hide.Alignment = ToolStripItemAlignment.Right;
+        hide.Overflow = ToolStripItemOverflow.Never;
         hide.Click += (_, _) => close();
         info.Click += (_, _) => { showSql = false; _ = LoadAsync(); };
         ddl.Click += (_, _) => { showSql = true; _ = LoadAsync(); };
@@ -72,8 +73,6 @@ internal sealed class Inspector : UserControl
         heading.Text = $"{obj.Name}\n{db.Profile.Name}  /  {obj.Schema}";
         info.Checked = !showSql;
         ddl.Checked = showSql;
-        info.ForeColor = showSql ? PageStyle.Blue : Color.White;
-        ddl.ForeColor = showSql ? Color.White : PageStyle.Blue;
         hint.Text = "正在读取…";
         using var source = new CancellationTokenSource();
         reading = source;

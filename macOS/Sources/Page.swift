@@ -83,10 +83,8 @@ final class Page: NSObject {
             case .failure(let e):
                 self.setNote("执行失败  ·  " + e.localizedDescription)
                 if self.editor != nil {
-                    self.queryResults = []; self.result = QueryResult()
-                    self.results.removeAllItems(); self.results.addItem(withTitle:"错误")
+                    self.clearQuery(e.localizedDescription, error: true)
                     self.feedback.stringValue = self.lastDuration
-                    self.showMessage(e.localizedDescription,error:true)
                 } else { warn(e.localizedDescription) }
             }
         }
@@ -103,13 +101,7 @@ final class Page: NSObject {
         afterExecution = nil
         let notice = "已重新连接，旧事务不会恢复。请确认目标后手动执行或刷新。"
         if editor != nil {
-            queryResults.removeAll()
-            result = QueryResult()
-            lastSQL = ""
-            feedback.stringValue = ""
-            results.removeAllItems()
-            results.addItem(withTitle: "结果")
-            showMessage(notice)
+            clearQuery(notice)
         } else if table != nil { resetTable(notice) }
         setNote(notice)
     }
@@ -127,7 +119,7 @@ final class Page: NSObject {
         else { app.browseAgain(self) }
     }
     func makeEditor(_ sql:String) {
-        let ed = SQLEditor(); editor = ed; ed.text = sql
+        let ed = SQLEditor(); editor = ed; ed.dialect = session.profile.kind; ed.text = sql
         ed.relations = { [weak self] in
             guard let self else { return [] }
             return self.app.schemaNode(self.session.profile.id,self.schema)?.relations ?? []
@@ -225,13 +217,7 @@ final class Page: NSObject {
             app.focusNode(node)
         }
         app.activate(self)
-        queryResults.removeAll(); result = QueryResult()
-        results.removeAllItems(); results.addItem(withTitle:"结果")
-        lastSQL = ""
-        feedback.stringValue = ""
-        let notice = "已切换到 \(schema)，请重新执行查询。"
-        setNote(notice)
-        showMessage(notice)
+        clearQuery("已切换到 \(schema)，请重新执行查询。")
     }
     func transaction() {
         let menu = NSMenu()
@@ -255,8 +241,11 @@ final class Page: NSObject {
         if tSQL && text.range(of: #"(?im)^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:--[^\r\n]*)?\r?$"#, options: .regularExpression) != nil {
             warn("请分批选中并执行 T-SQL，排除单独一行的 GO。"); return
         }
-        var statements = tSQL ? (text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? [] : [text]) : splitSQL(text)
-        if statements.isEmpty { setNote("没有可运行的 SQL"); return }
+        var statements = tSQL ? (text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? [] : [text]) : splitSQL(text, dialect: session.profile.kind)
+        if statements.isEmpty {
+            clearQuery("没有可运行的 SQL")
+            return
+        }
         if explain {
             guard !tSQL else { warn("SQL Server 暂不支持解释 SQL。"); return }
             guard statements.count == 1 else { warn("请只选择一条查询。"); return }
@@ -273,10 +262,14 @@ final class Page: NSObject {
         cancelFields()
         let k = session.profile.kind, ns = schema, s = session
         let maxRows = [500,1000,5000,10000][max(0,limit.indexOfSelectedItem)]
+        clearQuery("正在运行…")
         lastSQL = statements.joined(separator:";\n")
         if lastSQL.utf8.count <= 100_000 {
             if app.history.count >= 100 { app.history.removeLast() }
             app.history.insert((Date().formatted(date:.omitted,time:.standard),s.profile.id,ns,lastSQL),at:0)
+            for page in app.pages where page.category == .history && page.session === s {
+                app.browseAgain(page)
+            }
         }
         feedback.stringValue = "正在运行…"
         work({ db -> [QueryResult] in
@@ -312,6 +305,17 @@ final class Page: NSObject {
                let node = self.app.schemaNode(s.profile.id,ns) { self.app.load(node,force:true) }
         }
     }
+    private func clearQuery(_ notice: String, error: Bool = false) {
+        queryResults.removeAll()
+        result = QueryResult()
+        lastSQL = ""
+        feedback.stringValue = ""
+        results.removeAllItems()
+        results.addItem(withTitle: error ? "错误" : "结果")
+        showMessage(notice, error: error)
+        if !error { setNote(notice) }
+    }
+
     func showMessage(_ text:String,error:Bool = false) {
         // A hidden grid can still receive the result toolbar's Copy action.
         grid.clearRows()

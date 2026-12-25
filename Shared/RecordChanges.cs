@@ -35,9 +35,10 @@ internal sealed partial class DbSession
         => RunAsync(async token =>
         {
             EnsureWritable(obj);
-            if (original != null && (!obj.Equals(original.Table.ExtendedProperties["Source"]) ||
+            if (original != null && (!ReferenceEquals(original.Table.ExtendedProperties["PageOwner"], pageOwner) ||
+                !obj.Equals(original.Table.ExtendedProperties["Source"]) ||
                 RowOmitted(original)))
-                throw new InvalidOperationException("请选择同一张表中未省略字段的记录。");
+                throw new InvalidOperationException("请刷新并选择当前连接同一张表中未省略字段的记录。");
             if (original == null && names == null || names is { Length: 0 } ||
                 names != null && (names.Any(string.IsNullOrEmpty) || names.Distinct().Count() != names.Length))
                 throw new ArgumentException("请提供非空且不重复的字段名和至少一个值。");
@@ -93,17 +94,22 @@ internal sealed partial class DbSession
             if (original != null)
             {
                 if (keys.Length == 0) throw new InvalidOperationException("没有主键，无法安全定位单条记录。");
+                int index = original.Table.Rows.IndexOf(original);
+                if (index < 0) throw new InvalidOperationException("请选择当前表中的记录。");
                 var args = new List<(string, object)>();
                 var parts = new List<string>();
                 foreach (var key in keys)
                 {
-                    if (!original.Table.Columns.Contains(key.Name) || original.IsNull(key.Name) ||
-                        original.Table.Columns[key.Name]!.ExtendedProperties["Binary"] is true)
+                    if (original.Table.Columns[key.Name] is not { } column || original.IsNull(column) ||
+                        (Profile.Kind == DbKind.SQLite ? StorageAt(column, index) == SqliteStorage.Blob :
+                            column.ExtendedProperties["Binary"] is true))
                         throw new InvalidOperationException("无法安全读取完整主键。");
+                    object value = Profile.Kind == DbKind.SQLite
+                        ? SqliteValue(StorageAt(column, index), (string)original[column]) : original[column];
                     string parameter = $"@pk{args.Count}";
                     parts.Add($"{Quote(key.Name)}={parameter}");
-                    args.Add((parameter, original[key.Name]));
-                    Bind(parameter, original[key.Name]);
+                    args.Add((parameter, value));
+                    Bind(parameter, value);
                 }
                 condition = " WHERE " + string.Join(" AND ", parts);
                 string locked = Profile.Kind == DbKind.SQLite ? "" : " FOR UPDATE";
@@ -112,7 +118,9 @@ internal sealed partial class DbSession
                 if (result.Truncated || result.Data.Rows.Count != 1 ||
                     !result.Data.Columns.Cast<DataColumn>().Select(c => c.ColumnName)
                         .SequenceEqual(original.Table.Columns.Cast<DataColumn>().Select(c => c.ColumnName)) ||
-                    !result.Data.Rows[0].ItemArray.SequenceEqual(original.ItemArray))
+                    !result.Data.Rows[0].ItemArray.SequenceEqual(original.ItemArray) ||
+                    Profile.Kind == DbKind.SQLite && result.Data.Columns.Cast<DataColumn>().Any(c =>
+                        StorageAt(c, 0) != StorageAt(original.Table.Columns[c.Ordinal], index)))
                     throw new InvalidOperationException("这条记录已更改或无法唯一定位，请刷新再操作。");
             }
 

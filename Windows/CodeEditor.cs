@@ -21,6 +21,8 @@ internal sealed class CodeEditor : RichTextBox
         TABLES TABLESPACE TEMP TEMPORARY THEN TEXT TIME TIMESTAMP TIMESTAMPTZ TINYINT TO TRANSACTION TRIGGER
         TRUE TRUNCATE UNION UNIQUE UNSIGNED UPDATE USE USING UUID VACUUM VALUES VARBINARY VARCHAR VARCHAR2
         VARYING VIEW VIRTUAL WHEN WHERE WHILE WINDOW WITH WITHOUT YEAR ZONE
+        """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> Functions = new("""
         ABS AVG COALESCE CONCAT COUNT DATE_FORMAT DENSE_RANK FORMAT GROUP_CONCAT IFNULL JSON_EXTRACT
         LAG LEAD LENGTH LOWER MAX MIN NOW NULLIF RANK ROUND ROW_NUMBER STRFTIME SUBSTR SUBSTRING SUM TRIM UPPER
         """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
@@ -28,6 +30,8 @@ internal sealed class CodeEditor : RichTextBox
     private enum Kind { Word, Number, Literal, Identifier, Comment, Directive, Separator, Other }
     private readonly record struct Token(Kind Kind, int Start, int End);
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 125 };
+    private readonly Font codeFont;
+    private LineNumbers? gutter;
     private bool composing;
     private bool formatting;
     internal bool IsComposing => composing;
@@ -36,7 +40,12 @@ internal sealed class CodeEditor : RichTextBox
 
     public CodeEditor()
     {
-        var codeFont = new Font("Consolas", 11f);
+        codeFont = new Font("Cascadia Mono", 10.5f);
+        if (codeFont.Name != "Cascadia Mono")
+        {
+            codeFont.Dispose();
+            codeFont = new Font("Consolas", 11f);
+        }
         Font = codeFont;
         Disposed += (_, _) => codeFont.Dispose();
         BackColor = Color.White;
@@ -59,12 +68,130 @@ internal sealed class CodeEditor : RichTextBox
                 catch (InvalidComObjectException) { /* The window handle was recreated. */ }
             }
         };
-        TextChanged += (_, _) => Schedule();
-        VisibleChanged += (_, _) => Schedule();
-        HandleCreated += (_, _) => Schedule();
-        VScroll += (_, _) => Schedule();
+        TextChanged += (_, _) => { gutter?.Sync(); Schedule(); };
+        VisibleChanged += (_, _) => { gutter?.Sync(); Schedule(); };
+        HandleCreated += (_, _) => { gutter?.Sync(); Schedule(); };
+        VScroll += (_, _) => { if (!formatting) gutter?.Invalidate(); Schedule(); };
         HScroll += (_, _) => Schedule();
-        Resize += (_, _) => Schedule();
+        Resize += (_, _) => { gutter?.Invalidate(); Schedule(); };
+    }
+
+    internal Control CreateGutter() => gutter ??= new LineNumbers(this);
+
+    // A separate, non-focusable margin leaves RichEdit's text, undo and IME state alone.
+    // Use the native line layout so mixed Latin/CJK lines need not have equal heights.
+    private sealed class LineNumbers : Control
+    {
+        private readonly CodeEditor editor;
+        private int digits, count;
+        private float zoom;
+        private Font? labelFont;
+
+        internal LineNumbers(CodeEditor editor)
+        {
+            this.editor = editor;
+            Dock = DockStyle.Left;
+            Width = 54;
+            TabStop = false;
+            BackColor = Color.White;
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            SetStyle(ControlStyles.Selectable, false);
+            HandleCreated += (_, _) => Sync();
+            DpiChangedAfterParent += (_, _) => { digits = 0; Sync(); };
+        }
+
+        internal void Sync()
+        {
+            if (!IsHandleCreated || !editor.IsHandleCreated || IsDisposed || editor.IsDisposed) return;
+            count = (int)Native.Send(editor.Handle, Native.GetLineCount, 0, 0);
+            int required = 3;
+            for (int n = count; n >= 1000; n /= 10) required++;
+            float scale = Math.Clamp(editor.ZoomFactor, 0.6f, 2f);
+            if (scale != zoom || required != digits)
+            {
+                zoom = scale;
+                digits = required;
+                labelFont?.Dispose();
+                labelFont = new Font(editor.codeFont.FontFamily, 9.5f * zoom);
+                var text = TextRenderer.MeasureText(new string('8', digits), labelFont, Size.Empty, TextFormatFlags.NoPadding);
+                Width = Math.Max(LogicalToDeviceUnits(54), text.Width + LogicalToDeviceUnits(32));
+            }
+            Invalidate();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Native.MouseWheel && editor.IsHandleCreated)
+            {
+                m.Result = Native.Send(editor.Handle, m.Msg, m.WParam, m.LParam);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) editor.Focus();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (labelFont == null || !editor.IsHandleCreated || editor.IsDisposed) return;
+            int first = Math.Max(0, (int)Native.Send(editor.Handle, Native.GetFirstVisibleLine, 0, 0));
+            int active = editor.GetLineFromCharIndex(editor.SelectionStart);
+            int edge = Width - LogicalToDeviceUnits(12);
+            int right = edge - LogicalToDeviceUnits(10);
+            using var pen = new Pen(PageStyle.Line);
+            e.Graphics.DrawLine(pen, edge, 0, edge, Height);
+            if (first >= count) return;
+            int top = LineTop(first);
+            int lineHeight = Math.Max(1, (int)Math.Ceiling(editor.codeFont.GetHeight(e.Graphics) * editor.ZoomFactor));
+            int labelHeight = (int)Math.Ceiling(labelFont.GetHeight(e.Graphics));
+            int lastBottom = int.MinValue;
+            Span<char> number = stackalloc char[10];
+            for (int line = first; line < count && top < editor.ClientSize.Height; line++)
+            {
+                int next = line + 1 < count ? LineTop(line + 1) : top + lineHeight;
+                if (next <= top) next = top + lineHeight;
+                if (top >= lastBottom || line == active)
+                {
+                    var bounds = new Rectangle(0, top, right, Math.Max(labelHeight, next - top));
+                    (line + 1).TryFormat(number, out int length);
+                    TextRenderer.DrawText(e.Graphics, number[..length], labelFont, bounds,
+                        line == active ? PageStyle.Blue : PageStyle.Muted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    lastBottom = top + labelHeight - 1;
+                    if (line == active)
+                    {
+                        using var mark = new Pen(PageStyle.Blue, LogicalToDeviceUnits(2));
+                        e.Graphics.DrawLine(mark, edge, top, edge, next - 1);
+                    }
+                }
+                top = next;
+            }
+        }
+
+        private int LineTop(int line)
+        {
+            int index = editor.GetFirstCharIndexFromLine(line);
+            if (index < 0) return 0;
+            // EM_POSFROMCHAR also accepts the caret after a trailing newline.
+            Native.CharPosition(editor.Handle, Native.PosFromChar, out var point, index);
+            return point.Y;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                editor.gutter = null;
+                labelFont?.Dispose();
+                labelFont = null;
+            }
+            base.Dispose(disposing);
+        }
     }
 
     private void Schedule()
@@ -84,6 +211,7 @@ internal sealed class CodeEditor : RichTextBox
             return;
         }
         base.WndProc(ref m);
+        if (m.Msg is Native.MouseWheel or Native.SetZoom) gutter?.Sync();
         if (m.Msg == ImeEnd)
         {
             composing = false;
@@ -93,7 +221,11 @@ internal sealed class CodeEditor : RichTextBox
 
     protected override void OnSelectionChanged(EventArgs e)
     {
-        if (!formatting) base.OnSelectionChanged(e);
+        if (!formatting)
+        {
+            gutter?.Invalidate();
+            base.OnSelectionChanged(e);
+        }
     }
 
     protected override void OnTextChanged(EventArgs e)
@@ -126,15 +258,19 @@ internal sealed class CodeEditor : RichTextBox
             try
             {
                 PaintSpan(first, last, PageStyle.Ink);
+                var words = Keywords.GetAlternateLookup<ReadOnlySpan<char>>();
+                var functions = Functions.GetAlternateLookup<ReadOnlySpan<char>>();
                 foreach (var token in Scan(sql, Dialect))
                 {
                     if (token.Start >= last) break;
                     if (token.End <= first) continue;
+                    var span = sql.AsSpan(token.Start, token.End - token.Start);
                     Color color = token.Kind switch
                     {
-                        Kind.Word when Keywords.Contains(sql[token.Start..token.End]) => PageStyle.Blue,
-                        Kind.Literal => PageStyle.Red,
-                        Kind.Number => PageStyle.Green,
+                        Kind.Word when words.Contains(span) => PageStyle.Blue,
+                        Kind.Word when functions.Contains(span) => Color.FromArgb(118, 68, 179),
+                        Kind.Literal => Color.FromArgb(180, 48, 77),
+                        Kind.Number => Color.FromArgb(3, 122, 106),
                         Kind.Comment or Kind.Directive => PageStyle.Muted,
                         _ => Color.Empty
                     };
@@ -150,6 +286,7 @@ internal sealed class CodeEditor : RichTextBox
                 formatting = false;
                 Native.Send(Handle, Native.SetRedraw, 1, 0);
                 Invalidate();
+                gutter?.Invalidate();
             }
         }
         finally
@@ -312,6 +449,8 @@ internal sealed class CodeEditor : RichTextBox
         internal const int Suspend = -9999995, Resume = -9999994;
         internal const int SetRedraw = 0x0B, GetScrollPosition = 0x04DD, SetScrollPosition = 0x04DE;
         internal const int SetCharacterFormat = 0x0444, GetOleInterface = 0x043C;
+        internal const int GetLineCount = 0xBA, GetFirstVisibleLine = 0xCE, PosFromChar = 0x0426;
+        internal const int MouseWheel = 0x020A, SetZoom = 0x04E1;
 
         // CHARFORMATW. Leave the font family and script unchanged for CJK input.
         [StructLayout(LayoutKind.Explicit, Size = 92)]
@@ -330,6 +469,8 @@ internal sealed class CodeEditor : RichTextBox
         internal static extern nint Send(nint window, int message, nint param, nint value);
         [DllImport("user32.dll", EntryPoint = "SendMessageW")]
         internal static extern nint Scroll(nint window, int message, nint param, ref Point point);
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        internal static extern nint CharPosition(nint window, int message, out Point point, nint index);
         [DllImport("user32.dll", EntryPoint = "SendMessageW")]
         internal static extern nint Apply(nint window, int message, nint param, ref CharFormat format);
 

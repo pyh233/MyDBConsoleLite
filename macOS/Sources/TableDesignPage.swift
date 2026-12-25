@@ -256,7 +256,7 @@ final class TableDesignPage: NSView, NSTextViewDelegate {
             let sql = try changes()
             guard !sql.isEmpty else { setHint("暂无待执行的变更"); return }
             let version = revision
-            let expected = kind == .sqlServer ? [sql] : splitSQL(sql)
+            let expected = kind == .sqlServer ? [sql] : splitSQL(sql, dialect: kind)
             let query = page.app.launch(page.session,table.schema,sql:sql,title:"变更 · " + table.name)
             query.setNote("检查变更后按 ⇧⌘ Return 运行全部  ·  此操作将修改表结构")
             query.afterExecution = { [weak self, weak query] statements in

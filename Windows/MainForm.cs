@@ -9,17 +9,13 @@ internal sealed partial class MainForm : Form
     private readonly Dictionary<(Guid, string), List<DbObject>> objects = [];
     private readonly HashSet<Guid> opening = [];
     private readonly HashSet<TreeNode> loading = [];
-    private readonly TreeView tree = new()
+    private readonly ObjectTree tree = new();
+    private readonly TextBox search = new()
     {
-        Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, HideSelection = false,
-        BackColor = PageStyle.Light, ForeColor = PageStyle.Ink, LineColor = PageStyle.Line,
-        ShowLines = false, ShowNodeToolTips = true, FullRowSelect = true, ItemHeight = 26, Indent = 16
+        BorderStyle = BorderStyle.None, ForeColor = PageStyle.Ink, BackColor = Color.White,
+        PlaceholderText = "筛选表、视图和查询", AccessibleName = "筛选已加载的表、视图和查询"
     };
-    private readonly TextBox search = new() { Dock = DockStyle.Fill, PlaceholderText = "筛选已加载的表、视图和查询" };
-    private readonly TabControl tabs = new()
-    {
-        Dock = DockStyle.Fill, Padding = new Point(14, 6), ShowToolTips = true, HotTrack = true
-    };
+    private readonly WorkspaceTabs tabs = new();
     private readonly Label welcome = new()
     {
         Dock = DockStyle.Fill, BackColor = Color.White, ForeColor = PageStyle.Muted,
@@ -27,7 +23,7 @@ internal sealed partial class MainForm : Form
         Text = "MyDBConsole Lite\n\n双击左侧连接，选择数据库后按 Ctrl+N 新建查询。\n双击表或视图浏览数据。"
     };
     private readonly ToolStripStatusLabel status = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ToolStripButton view = PageStyle.Button("查看", "显示或隐藏右侧信息和 DDL", PageStyle.Blue);
+    private readonly ToolStripButton view = PageStyle.Button("查看", "显示或隐藏右侧信息和 DDL", PageStyle.Ink, Glyph.Inspector);
     private readonly SplitContainer area = new()
     {
         Size = new Size(980, 680), Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel2,
@@ -54,12 +50,19 @@ internal sealed partial class MainForm : Form
         var sidebar = new SplitContainer
         {
             Size = ClientSize, Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1,
-            SplitterDistance = 252, SplitterWidth = 5, Panel1MinSize = 165, Panel2MinSize = 530, BackColor = PageStyle.Line
+            SplitterDistance = 252, SplitterWidth = 4, Panel1MinSize = 165, Panel2MinSize = 530, BackColor = PageStyle.Line
         };
         sidebar.Panel1.BackColor = PageStyle.Light;
-        sidebar.Panel1.Padding = new Padding(5, 0, 3, 3);
-        var filter = new Panel { Dock = DockStyle.Top, Height = 42, Padding = new Padding(6, 7, 6, 5) };
-        filter.Controls.Add(search);
+        sidebar.Panel1.Padding = new Padding(4, 0, 3, 3);
+        void CreateConnection() => _ = Guard(() => EditAsync(null));
+        var add = PageStyle.Button("新建连接", "新建连接", PageStyle.Green, Glyph.Add);
+        add.DisplayStyle = ToolStripItemDisplayStyle.Image;
+        add.Alignment = ToolStripItemAlignment.Right;
+        add.Click += (_, _) => CreateConnection();
+        var title = new ToolStripLabel("连接") { Padding = new Padding(2, 0, 0, 0) };
+        var heading = PageStyle.Bar(title, add);
+        heading.BackColor = PageStyle.Light;
+        var filter = new ObjectSearch(search);
         var searchDelay = new System.Windows.Forms.Timer { Interval = 180 };
         void UpdateTree()
         {
@@ -76,7 +79,7 @@ internal sealed partial class MainForm : Form
             if (search.TextLength == 0) UpdateTree();
             else searchDelay.Start();
         };
-        sidebar.Panel1.Controls.AddRange([tree, filter]);
+        sidebar.Panel1.Controls.AddRange([tree, filter, heading]);
         sidebar.Panel2.Controls.Add(area);
         area.Panel1.BackColor = Color.White;
         area.Panel1.Controls.AddRange([welcome, tabs]);
@@ -84,36 +87,48 @@ internal sealed partial class MainForm : Form
         area.Panel2.Controls.Add(inspector);
         area.Panel2Collapsed = true;
 
-        ToolStripButton ActionButton(string title, string tip, Action action, Color? color = null)
+        ToolStripButton ActionButton(Glyph icon, string title, string tip, Action action)
         {
-            var button = PageStyle.Button(title, tip, color ?? PageStyle.Blue);
+            var button = PageStyle.Button(title, tip, PageStyle.Ink, icon);
             button.Click += (_, _) => action();
             return button;
         }
 
         view.Alignment = ToolStripItemAlignment.Right;
         view.Click += (_, _) => ToggleInspector();
-        var bar = PageStyle.Bar(
-            ActionButton("＋ 连接", "新建连接", () => _ = Guard(() => EditAsync(null)), PageStyle.Green),
-            ActionButton("新建查询", "Ctrl+N", () => NewQuery()),
-            ActionButton("打开", "打开 SQL 文件  Ctrl+O", OpenFile),
-            ActionButton("保存", "保存查询  Ctrl+S", () => SaveActive(false)),
-            ActionButton("另存为", "另存为 SQL 文件  Ctrl+Shift+S", () => SaveActive(true)),
-            FavoriteMenu(),
+        var more = new ToolStripDropDownButton("更多", Icons.Get(Glyph.More))
+        {
+            ToolTipText = "另存为、关闭页和检查更新", Alignment = ToolStripItemAlignment.Right,
+            ShowDropDownArrow = false
+        };
+        more.DropDownItems.Add(new ToolStripMenuItem("另存为…", null, (_, _) => SaveActive(true))
+            { ShortcutKeyDisplayString = "Ctrl+Shift+S" });
+        more.DropDownItems.Add(new ToolStripMenuItem("关闭页", null, (_, _) => ClosePage(Active))
+            { ShortcutKeyDisplayString = "Ctrl+W" });
+        more.DropDownItems.Add(new ToolStripSeparator());
+        more.DropDownItems.Add("检查更新", null, (_, _) => _ = Guard(CheckUpdatesAsync));
+        var bar = PageStyle.MainBar(
+            ActionButton(Glyph.Connect, "连接", "新建连接", CreateConnection),
+            ActionButton(Glyph.NewQuery, "新建查询", "新建查询  Ctrl+N", () => NewQuery()),
+            ActionButton(Glyph.Open, "打开", "打开 SQL 文件  Ctrl+O", OpenFile),
+            ActionButton(Glyph.Save, "保存", "保存查询  Ctrl+S", () => SaveActive(false)),
             new ToolStripSeparator(),
-            ActionButton("新建表", "设计数据表并生成 SQL", () => _ = Guard(() => DesignAsync(null)), PageStyle.Green),
-            ActionButton("设计表", "修改选中表的字段并预览 SQL", () => _ = Guard(DesignSelectedAsync)),
-            ActionButton("表", "当前库的表", () => Browse("表")),
-            ActionButton("视图", "当前库的视图", () => Browse("视图")),
-            ActionButton("查询", "已保存的查询", () => Browse("查询")),
-            new ToolStripSeparator(),
-            ActionButton("历史", "查看当前连接内的成功查询", ShowHistory),
-            ActionButton("刷新", "刷新当前页或对象树  F5", () => _ = Guard(RefreshAsync)),
-            ActionButton("关闭页", "关闭当前标签页  Ctrl+W", () => ClosePage(Active), PageStyle.Muted),
-            ActionButton("检查更新", "检查 GitHub 发布的新版本", () => _ = Guard(CheckUpdatesAsync)), view);
-        bar.Padding = new Padding(8, 8, 8, 8);
-        var footer = new StatusStrip { BackColor = PageStyle.Light, ForeColor = PageStyle.Muted, SizingGrip = false };
-        footer.Items.AddRange([status, new ToolStripStatusLabel("MyDBConsole Lite   0.5.0")]);
+            ActionButton(Glyph.Table, "表", "当前库的表", () => Browse("表")),
+            ActionButton(Glyph.View, "视图", "当前库的视图", () => Browse("视图")),
+            ActionButton(Glyph.Query, "查询", "已保存的查询", () => Browse("查询")),
+            ActionButton(Glyph.AddTable, "新建表", "设计数据表并生成 SQL", () => _ = Guard(() => DesignAsync(null))),
+            ActionButton(Glyph.Design, "设计表", "修改选中表的字段并预览 SQL", () => _ = Guard(DesignSelectedAsync)),
+            new ToolStripSeparator(), FavoriteMenu(),
+            ActionButton(Glyph.History, "历史", "查看当前连接内的成功查询", ShowHistory),
+            ActionButton(Glyph.Refresh, "刷新", "刷新当前页或对象树  F5", () => _ = Guard(RefreshAsync)),
+            more, view);
+        var footer = new StatusStrip
+        {
+            BackColor = PageStyle.Light, ForeColor = PageStyle.Muted, SizingGrip = false,
+            Renderer = new PageStyle.BarRenderer(), Padding = new Padding(10, 3, 10, 3)
+        };
+        status.Image = Icons.Get(Glyph.Offline);
+        footer.Items.AddRange([status, new ToolStripStatusLabel($"MyDBConsole Lite   {Application.ProductVersion?.Split('+')[0]}")]);
         Controls.AddRange([sidebar, bar, footer]);
         ConfigureTree();
         tabs.Click += (_, _) => ActivatedPage();
@@ -146,6 +161,7 @@ internal sealed partial class MainForm : Form
     {
         current = target;
         DbSession? db = target == null ? null : sessions.GetValueOrDefault(target.Id);
+        status.Image = Icons.Get(db == null ? Glyph.Offline : Glyph.Server);
         status.ForeColor = db == null ? PageStyle.Muted : PageStyle.Tint(db.Profile, PageStyle.Muted);
         status.Text = db == null ? "双击连接以打开，右键可编辑连接" :
             string.Join("   /   ", new[] { PageStyle.Label(db.Profile),
@@ -158,7 +174,6 @@ internal sealed partial class MainForm : Form
     {
         area.Panel2Collapsed = !area.Panel2Collapsed;
         view.Checked = !area.Panel2Collapsed;
-        view.ForeColor = view.Checked ? Color.White : PageStyle.Blue;
         FocusTarget(current);
     }
 

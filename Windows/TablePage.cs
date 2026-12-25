@@ -25,11 +25,11 @@ internal sealed partial class TablePage : UserControl
         PageStyle.Button("索引", "查看索引定义", PageStyle.Ink),
         PageStyle.Button("DDL", "查看创建语句", PageStyle.Ink)
     ];
-    private readonly ToolStripButton reload = PageStyle.Button("刷新", "重新读取当前内容", PageStyle.Blue);
-    private readonly ToolStripButton stop = PageStyle.Button("停止", "取消读取", PageStyle.Red);
-    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新读取  Ctrl+F", PageStyle.Blue);
-    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前页为 CSV、JSON 或 SQL", PageStyle.Blue);
-    private readonly ToolStripButton copy = PageStyle.Button("复制 DDL", "复制创建语句", PageStyle.Blue);
+    private readonly ToolStripButton reload = PageStyle.Button("刷新", "重新读取当前内容", PageStyle.Blue, Glyph.Refresh);
+    private readonly ToolStripButton stop = PageStyle.Button("停止", "取消读取", PageStyle.Red, Glyph.Stop);
+    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新读取  Ctrl+F", PageStyle.Blue, Glyph.Search);
+    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前页为 CSV、JSON 或 SQL", PageStyle.Blue, Glyph.Export);
+    private readonly ToolStripButton copy = PageStyle.Button("复制 DDL", "复制创建语句", PageStyle.Blue, Glyph.Copy);
     private readonly ToolStripButton first = PageStyle.Button("首页", "回到第一页", PageStyle.Blue);
     private readonly ToolStripButton previous = PageStyle.Button("上一页", "上一页", PageStyle.Blue);
     private readonly ToolStripButton next = PageStyle.Button("下一页", "下一页", PageStyle.Blue);
@@ -151,7 +151,6 @@ internal sealed partial class TablePage : UserControl
         {
             var item = tabs[i];
             item.Checked = (int)tab == i;
-            item.ForeColor = item.Checked ? Color.White : PageStyle.Ink;
             item.Enabled = ready;
         }
         UpdateRecordButtons();

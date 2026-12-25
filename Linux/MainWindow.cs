@@ -19,10 +19,12 @@ internal sealed partial class MainWindow : Window
     private readonly ComboBox schemas = new() { HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "选择数据库或架构" };
     private readonly TextBox search = new() { Watermark = "筛选名称或备注" };
     private readonly DispatcherTimer searchDelay = new() { Interval = TimeSpan.FromMilliseconds(100) };
-    private static readonly FuncDataTemplate<string> nameTemplate = new((name, _) =>
-        new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis });
+    private static readonly FuncDataTemplate<string> tableTemplate = ToolbarIcon.Table.ItemTemplate();
+    private static readonly FuncDataTemplate<string> viewTemplate = ToolbarIcon.View.ItemTemplate();
+    private static readonly FuncDataTemplate<string> queryTemplate = ToolbarIcon.Query.ItemTemplate();
+    private readonly Dictionary<string, Button> categories = [];
     private readonly ListBox items = new() { Background = Brushes.Transparent, BorderThickness = new Thickness(0) };
-    private readonly TabControl tabs = new() { Background = Brushes.White };
+    private readonly TabControl tabs = new() { Background = Brushes.White, Padding = new Thickness(0) };
     private readonly TextBlock status = PageUi.Label("选择连接以开始");
     private readonly TextBlock context = PageUi.Label();
     private readonly Button connect = PageUi.Button("连接", "连接或断开所选数据库", PageUi.Green);
@@ -74,38 +76,52 @@ internal sealed partial class MainWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         var newConnection = Action("＋ 连接", "新建连接", () => EditAsync(null), PageUi.Green);
         var inspect = PageUi.Button("查看", "显示或收起对象信息和 DDL", PageUi.Blue);
-        var bar = PageUi.Bar(context, newConnection,
-            Action("新建查询", "Ctrl+N", NewAsync, PageUi.Blue),
-            Action("打开", "打开 SQL 文件  Ctrl+O", OpenFileAsync),
-            Action("保存", "保存到本地查询  Ctrl+S", () => SaveAsync(false)),
-            Action("另存为", "保存 SQL 文件  Ctrl+Shift+S", () => SaveAsync(true)),
-            createTable,
-            Action("表列表", "查看表统计和注释", ShowTablesAsync, PageUi.Blue),
-            Action("刷新", "刷新对象和当前表  F5", RefreshAsync),
-            Action("关闭页", "Ctrl+W", () => CloseTabAsync(Active)), inspect, updates);
+        static Border Divider() => new() { Width = 1, Height = 31, Margin = new Thickness(6, 0), Background = PageUi.Line };
+        var primary = Row(
+            ToolbarIcon.Connect.Attach(newConnection, true),
+            ToolbarIcon.Query.Attach(Action("新建查询", "Ctrl+N", NewAsync), true),
+            Divider(),
+            ToolbarIcon.Open.Attach(Action("打开", "打开 SQL 文件  Ctrl+O", OpenFileAsync), true),
+            ToolbarIcon.Save.Attach(Action("保存", "保存到本地查询  Ctrl+S", () => SaveAsync(false)), true),
+            ToolbarIcon.Copy.Attach(Action("另存为", "保存 SQL 文件  Ctrl+Shift+S", () => SaveAsync(true)), true),
+            Divider(),
+            ToolbarIcon.Create.Attach(createTable, true),
+            ToolbarIcon.Table.Attach(Action("表列表", "查看表统计和注释", ShowTablesAsync), true),
+            ToolbarIcon.Refresh.Attach(Action("刷新", "刷新对象和当前表  F5", RefreshAsync), true),
+            ToolbarIcon.Close.Attach(Action("关闭页", "Ctrl+W", () => CloseTabAsync(Active)), true));
+        var secondary = Row(ToolbarIcon.Update.Attach(updates, true), ToolbarIcon.Inspect.Attach(inspect, true));
+        context.HorizontalAlignment = HorizontalAlignment.Right;
+        var bar = PageUi.Strip(PageUi.Columns("Auto,*,Auto", primary, context, secondary));
         updates.Click += (_, _) => Run(CheckUpdatesAsync);
-        bar.Padding = new Thickness(12, 10);
+        bar.Padding = new Thickness(10, 6);
         connect.Click += (_, _) => Run(() => ChangeConnectionAsync(null));
         edit.Click += (_, _) => Run(() => EditAsync(Selected));
         remove.Click += (_, _) => Run(RemoveAsync);
+        foreach (var button in new[] { connect, edit, remove, createSchema }) PageUi.Flat(button);
+        foreach (var picker in new[] { profiles, schemas }) PageUi.StylePicker(picker);
+        search.Background = Brushes.White;
+        search.BorderBrush = PageUi.Line;
+        search.CornerRadius = new CornerRadius(5);
+        search.MinHeight = 30;
+        search.FontSize = 13;
+        search.InnerLeftContent = new Border { Padding = new Thickness(8, 0, 0, 0), Child = ToolbarIcon.Find.Make() };
         var actions = Row(connect, edit, remove);
-        var groups = new WrapPanel
-        {
-            ItemSpacing = 3, LineSpacing = 3,
-            Children = { Group("表"), Group("视图"), Group("查询"), Group("收藏夹") }
-        };
+        var groups = PageUi.Columns("*,*,*,1.25*", Group("表"), Group("视图"), Group("查询"), Group("收藏夹"));
+        groups.ColumnSpacing = 2;
         var side = new StackPanel { Spacing = 8, Margin = new Thickness(12, 14, 12, 6) };
         side.Children.Add(new TextBlock { Text = "连接", FontWeight = FontWeight.SemiBold });
         side.Children.Add(profiles);
         side.Children.Add(actions);
         createSchema.Click += (_, _) => Run(CreateSchemaAsync);
         createTable.Click += (_, _) => Run(() => DesignAsync(null));
-        side.Children.Add(PageUi.Columns("*,Auto", schemas, createSchema));
+        var database = PageUi.Columns("*,Auto", schemas, createSchema);
+        database.ColumnSpacing = 0;
+        side.Children.Add(database);
         side.Children.Add(groups);
         side.Children.Add(search);
         var navigation = PageUi.Rows("Auto,*", side, items);
         navigation.Background = PageUi.Light;
-        var body = new Grid { ColumnDefinitions = new ColumnDefinitions("256,5,*,0,0") };
+        var body = new Grid { ColumnDefinitions = new ColumnDefinitions("256,4,*,0,0") };
         body.ColumnDefinitions[0].MinWidth = 218;
         body.ColumnDefinitions[2].MinWidth = 390;
         var splitter = new GridSplitter { Background = PageUi.Line, ResizeDirection = GridResizeDirection.Columns };
@@ -119,15 +135,25 @@ internal sealed partial class MainWindow : Window
         {
             Background = PageUi.Line, ResizeDirection = GridResizeDirection.Columns, IsVisible = false
         };
+        void FitPanels(double width)
+        {
+            // Keep the center usable when the window shrinks after either splitter was dragged.
+            var left = body.ColumnDefinitions[0];
+            var right = body.ColumnDefinitions[4];
+            double available = width - body.ColumnDefinitions[2].MinWidth - (divider.IsVisible ? 8 : 4);
+            left.MaxWidth = Math.Max(left.MinWidth, available - right.MinWidth);
+            right.MaxWidth = Math.Max(right.MinWidth, available - Math.Min(left.Width.Value, left.MaxWidth));
+        }
+        body.SizeChanged += (_, e) => FitPanels(e.NewSize.Width);
+        splitter.DragCompleted += (_, _) => FitPanels(body.Bounds.Width);
         void SetInspector(bool show)
         {
-            if (show && body.ColumnDefinitions[0].ActualWidth > Bounds.Width - 690)
-                body.ColumnDefinitions[0].Width = new GridLength(Math.Max(218, Bounds.Width - 690));
             inspector!.IsVisible = divider.IsVisible = show;
-            inspect.Classes.Set("accent", show);
-            body.ColumnDefinitions[3].Width = new GridLength(show ? 5 : 0);
+            PageUi.Select(inspect, show);
+            body.ColumnDefinitions[3].Width = new GridLength(show ? 4 : 0);
             body.ColumnDefinitions[4].MinWidth = show ? 215 : 0;
             body.ColumnDefinitions[4].Width = new GridLength(show ? 280 : 0);
+            FitPanels(body.Bounds.Width);
             inspector.Display(show ? db : null, show ? inspected : null);
         }
         inspector = new Inspector(() => SetInspector(false)) { IsVisible = false };
@@ -239,7 +265,10 @@ internal sealed partial class MainWindow : Window
     private Button Group(string title)
     {
         var button = PageUi.Button(title, title == "查询" ? "保存在本机的查询" : title, PageUi.Blue);
-        button.Padding = new Thickness(6, 4);
+        categories.Add(title, button);
+        PageUi.Flat(button);
+        button.Padding = new Thickness(2, 4);
+        button.HorizontalAlignment = HorizontalAlignment.Stretch;
         button.Click += (_, _) => { category = title; Inspect(null); RenderItems(); };
         return button;
     }
@@ -338,8 +367,14 @@ internal sealed partial class MainWindow : Window
         if (db != null) Run(LoadAsync);
     }
 
+    private void HighlightCategory()
+    {
+        foreach (var (name, button) in categories) PageUi.Select(button, category == name);
+    }
+
     private void UpdateActions()
     {
+        HighlightCategory();
         profiles.IsEnabled = !busy;
         connect.Content = db == null ? "连接" : "断开";
         connect.IsEnabled = !busy && profiles.SelectedIndex >= 0;
@@ -475,7 +510,9 @@ internal sealed partial class MainWindow : Window
                 var page = AddQuery("""
                     SELECT order_no AS 订单号, name AS 客户, city AS 城市,
                            status AS 状态, amount AS 金额, created_at AS 下单时间
-                    FROM order_details ORDER BY created_at DESC LIMIT 100;
+                    FROM order_details
+                    ORDER BY created_at DESC
+                    LIMIT 100;
                     """, "示例查询");
                 _ = page.RunAsync();
             }
@@ -540,6 +577,8 @@ internal sealed partial class MainWindow : Window
             catalog = list;
             catalogSchema = schema;
             RenderItems();
+            if (inspected is { } prior && prior.Schema == schema)
+                Inspect(catalog.FirstOrDefault(t => t.Name == prior.Name && t.IsView == prior.IsView));
             return true;
         }
         catch (Exception) when (request.IsCancellationRequested) { return false; }
@@ -562,6 +601,16 @@ internal sealed partial class MainWindow : Window
                 if (!await Dialogs.ConfirmAsync(this, "移除查询", $"删除本机保存的查询「{query.Name}」？")) return;
                 if (closed || !store!.Queries.Contains(query)) return;
                 store.Remove(query);
+                // A deleted name can immediately be reused. Open editors must no longer
+                // resolve to that name, even when detached or in a background workspace.
+                foreach (var tab in AllTabs())
+                {
+                    if (tab.Content is not QueryPage page || tab.Tag is not Document doc ||
+                        doc.SavedName != query.Name || doc.Schema != query.Schema ||
+                        SessionOf(tab)?.Profile.Id != query.Connection) continue;
+                    tab.Tag = doc with { SavedName = null };
+                    page.Dirty = true;
+                }
                 RenderItems();
             });
             row.ContextMenu = new ContextMenu { Items = { delete } };
@@ -575,6 +624,7 @@ internal sealed partial class MainWindow : Window
     private void RenderItems()
     {
         searchDelay.Stop();
+        HighlightCategory();
         if (category == "收藏夹") { RenderFavorites(); return; }
         if (db == null || Schema.Length == 0) { items.ItemsSource = null; return; }
         string filter = search.Text?.Trim() ?? "";
@@ -584,7 +634,9 @@ internal sealed partial class MainWindow : Window
         {
             var row = new ListBoxItem
             {
-                Content = name, ContentTemplate = nameTemplate,
+                Content = name,
+                ContentTemplate = target is SavedQuery ? queryTemplate : category == "视图" ? viewTemplate : tableTemplate,
+                MinHeight = 30, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Tag = target, Padding = new Thickness(12, 5), FontSize = 13
             };
             ToolTip.SetTip(row, tip == "" ? name : name + "\n" + tip);
@@ -628,7 +680,7 @@ internal sealed partial class MainWindow : Window
     private TabItem AddTab(Document doc, Control body)
     {
         var tab = new TabItem { Content = body, Tag = doc, Padding = new Thickness(10, 6) };
-        var title = new TextBlock { Foreground = PageUi.Ink, MaxWidth = 195, TextTrimming = TextTrimming.CharacterEllipsis,
+        var title = new TextBlock { FontSize = 13, Foreground = PageUi.Ink, MaxWidth = 195, TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center };
         void UpdateTitle()
         {
@@ -648,7 +700,10 @@ internal sealed partial class MainWindow : Window
         close.MinHeight = 21;
         close.Background = Brushes.Transparent;
         close.BorderThickness = new Thickness(0);
-        tab.Header = Row(title, close);
+        var icon = body is QueryPage ? ToolbarIcon.Query : doc.Table is { IsView: true } ? ToolbarIcon.View : ToolbarIcon.Table;
+        var header = Row(icon.Make(), title, close);
+        header.Margin = new Thickness(2, 4);
+        tab.Header = header;
         tab.ContextMenu = TabMenu(tab);
         tabs.Items.Add(tab);
         tabs.SelectedItem = tab;
@@ -705,14 +760,16 @@ internal sealed partial class MainWindow : Window
         {
             using var destination = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "保存 SQL 文件", DefaultExtension = "sql", SuggestedFileName = Path.GetFileNameWithoutExtension(doc.Title) + ".sql"
+                Title = "保存 SQL 文件", DefaultExtension = "sql", ShowOverwritePrompt = true,
+                SuggestedFileName = Path.GetFileNameWithoutExtension(doc.Title) + ".sql"
             });
             if (destination == null) return;
-            await using var output = await destination.OpenWriteAsync();
-            if (output.CanSeek) output.SetLength(0);
             string text = query.Sql;
-            await output.WriteAsync(Encoding.UTF8.GetBytes(text));
-            await output.FlushAsync();
+            await FileOutput.WriteAsync(destination, output =>
+            {
+                using var writer = new StreamWriter(output, new UTF8Encoding(false), leaveOpen: true);
+                writer.Write(text);
+            });
             status.Text = $"已导出 {destination.Name}";
             if (doc.SavedName == null && text == query.Sql) query.Dirty = false;
             return;
@@ -726,7 +783,7 @@ internal sealed partial class MainWindow : Window
         tab.Tag = doc with { Title = name, SavedName = name };
         query.Dirty = false;
         if (owner != this) owner.Title = $"{name}  ·  {ProfileLabels.Location(source.Profile, doc.Schema)}";
-        if (tab.Header is StackPanel header && header.Children[0] is TextBlock title)
+        if (tab.Header is StackPanel header && header.Children.OfType<TextBlock>().FirstOrDefault() is { } title)
         {
             title.Text = name;
             ToolTip.SetTip(title, $"{doc.Schema}  /  {name}");

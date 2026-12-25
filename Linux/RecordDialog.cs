@@ -23,16 +23,22 @@ internal sealed class RecordDialog : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         ShowInTaskbar = false;
         var rows = new StackPanel { Spacing = 8 };
+        int rowIndex = source?.Table.Rows.IndexOf(source) ?? -1;
+        bool cannotDuplicate = false;
         foreach (var field in fields)
         {
-            bool locked = field.Generated || editing && (field.Primary || field.Auto);
             bool supplied = source != null && source.Table.Columns.Contains(field.Name);
             string? original = supplied ? source![field.Name] as string : null;
+            // SQLite may mix real blobs and text that looks like hex in the same column.
+            bool binary = original != null && (editing || !field.Primary && !field.Auto) &&
+                DbSession.BinaryCell(source!.Table.Columns[field.Name]!, rowIndex);
+            if (binary && action == RowAction.Duplicate && !field.Generated) cannotDuplicate = true;
+            bool locked = binary || field.Generated || editing && (field.Primary || field.Auto);
             bool prefill = supplied && !editing && !field.Primary && !field.Auto && !locked;
             var title = PageUi.Label(field.Name + (field.Primary ? "  ◆" : ""));
             title.Foreground = PageUi.Ink;
             title.FontWeight = FontWeight.SemiBold;
-            var label = new StackPanel { Children = { title, PageUi.Label(field.Type) } };
+            var label = new StackPanel { Children = { title, PageUi.Label(binary ? "二进制 · 只读" : field.Type) } };
             ToolTip.SetTip(label, $"{field.Name}  {field.Type}\n{field.Comment}".Trim());
             var input = new TextBox
             {
@@ -55,6 +61,12 @@ internal sealed class RecordDialog : Window
             "留在「用默认值」的字段不会写入。选择「输入值」后留空可写入空字符串。");
         hint.Margin = new Thickness(0, 0, 0, 14);
         var submit = new Button { Content = editing ? "保存修改" : "插入记录" };
+        if (cannotDuplicate)
+        {
+            submit.IsEnabled = false;
+            hint.Foreground = PageUi.Red;
+            hint.Text = "此行含二进制数据，不能直接复制。请使用 SQL 编辑器。";
+        }
         submit.Classes.Add("accent");
         var cancel = new Button { Content = "取消", IsCancel = true };
         cancel.Click += (_, _) => Close();

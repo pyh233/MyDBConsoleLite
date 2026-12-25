@@ -5,13 +5,13 @@ namespace MyDBConsoleLite;
 internal sealed partial class TablePage
 {
     private readonly ToolStripTextBox filter = new() { AutoSize = false, Width = 208, ToolTipText = "输入 WHERE 条件后按回车" };
-    private readonly ToolStripButton apply = PageStyle.Button("筛选", "应用 WHERE 条件", PageStyle.Blue);
+    private readonly ToolStripButton apply = PageStyle.Button("筛选", "应用 WHERE 条件", PageStyle.Blue, Glyph.Filter);
     private readonly ToolStripButton clear = PageStyle.Button("清除", "移除筛选", PageStyle.Muted);
-    private readonly ToolStripButton insert = PageStyle.Button("新增", "添加一条记录", PageStyle.Green);
-    private readonly ToolStripButton edit = PageStyle.Button("编辑", "按主键编辑当前记录", PageStyle.Blue);
-    private readonly ToolStripButton duplicate = PageStyle.Button("复制行", "基于当前行新增记录", PageStyle.Blue);
-    private readonly ToolStripButton delete = PageStyle.Button("删除", "按主键删除当前记录", PageStyle.Red);
-    private readonly ToolStripButton import = PageStyle.Button("导入", "从 UTF-8 CSV 导入记录", PageStyle.Blue);
+    private readonly ToolStripButton insert = PageStyle.Button("新增", "添加一条记录", PageStyle.Green, Glyph.Add);
+    private readonly ToolStripButton edit = PageStyle.Button("编辑", "按主键编辑当前记录", PageStyle.Blue, Glyph.Edit);
+    private readonly ToolStripButton duplicate = PageStyle.Button("复制行", "基于当前行新增记录", PageStyle.Blue, Glyph.Copy);
+    private readonly ToolStripButton delete = PageStyle.Button("删除", "按主键删除当前记录", PageStyle.Red, Glyph.Delete);
+    private readonly ToolStripButton import = PageStyle.Button("导入", "从 UTF-8 CSV 导入记录", PageStyle.Blue, Glyph.Import);
     private string condition = "";
     internal bool IsWriting { get; private set; }
     private DataRow? SelectedRow => (grid.CurrentRow?.DataBoundItem as DataRowView)?.Row;
@@ -144,6 +144,13 @@ internal sealed partial class TablePage
                 }
                 else
                 {
+                    if (action == duplicate && selected != null)
+                    {
+                        int index = selected.Table.Rows.IndexOf(selected);
+                        if (columns.Any(f => !f.Primary && !f.Auto && !f.Generated &&
+                            selected.Table.Columns[f.Name] is { } column && !selected.IsNull(column) && DbSession.BinaryCell(column, index)))
+                            throw new InvalidOperationException("该记录包含二进制数据，请在 SQL 编辑器中复制。");
+                    }
                     using var dialog = new RecordDialog(action.Text + "  ·  " + target, columns, selected, action == edit);
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     values = dialog.Values;
@@ -203,10 +210,11 @@ internal sealed class RecordDialog : Form
             DataSource = new[] { initial, "指定值", "NULL" }, FlatStyle = FlatStyle.Flat });
         grid.Columns.Add("Value", "值");
         grid.Columns["Value"]!.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+        int sourceIndex = source == null ? -1 : source.Table.Rows.IndexOf(source);
         foreach (var field in fields)
         {
             bool hasValue = source != null && source.Table.Columns.Contains(field.Name);
-            bool binary = hasValue && source!.Table.Columns[field.Name]!.ExtendedProperties["Binary"] is true;
+            bool binary = hasValue && DbSession.BinaryCell(source!.Table.Columns[field.Name]!, sourceIndex);
             bool locked = field.Generated || field.Auto || updating && field.Primary || binary;
             bool copy = !updating && hasValue && !locked && !field.Primary;
             var value = hasValue && (updating || copy) ? source![field.Name] as string : null;

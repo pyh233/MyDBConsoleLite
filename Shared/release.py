@@ -106,7 +106,13 @@ def publish(assets):
     assets[checksums.name] = digest(checksums)
     notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
              f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
-    if version == "0.4.2":
+    if version == "0.5.1":
+        notes = ("本版更新 Windows 和 Linux 界面，并修复三平台日常查询、编辑与导出中的问题。\n\n"
+                 "- Windows 新增分组工具栏、导航图标和标签页关闭按钮，调整编辑器、行号与结果表格。\n"
+                 "- Linux 优化工具栏、导航与窄窗口布局，结果列宽随窗口调整，手动调整后保留到下次加载。\n"
+                 "- 加强跨连接和过期记录的写入检查，修复 SQLite 混合类型主键可能定位错误记录的问题。\n"
+                 "- 改进 SQL 选区处理、二进制字段和导出，避免失败时覆盖已有导出文件。\n\n" + notes)
+    elif version == "0.4.2":
         notes = ("本版修复多连接、多标签切换时的几个问题，建议多开工作区的用户更新。\n\n"
                  "- Linux 修复断开确认期间其他窗口关闭可能导致断错连接和丢失草稿的问题。\n"
                  "- Windows 跨库打开同一 SQL 文件时先确认目标，避免误用原连接。\n"
@@ -117,6 +123,9 @@ def publish(assets):
         notes = ("右键标签页即可批量关闭、移到新窗口、收藏或在左侧导航树中定位。"
                  "移回主窗口时会保留查询内容和结果。\n\n" + notes)
     # Never replace an already published release. Keep failed uploads as drafts.
+    # A manual release may have finished while a platform runner was queued.
+    existing = gh("api", f"{repo}/releases", "--paginate", "--jq", ".[].tag_name")
+    require(tag not in existing.splitlines(), f"Release or draft already exists for {tag}, leaving it untouched")
     gh("release", "create", tag, "--verify-tag", "--draft", "--title", f"MyDBConsole Lite {version}",
        "--notes", notes, "--generate-notes", *(str(dist / name) for name in assets))
     release = json.loads(gh("release", "view", tag, "--json", "isDraft,databaseId"))

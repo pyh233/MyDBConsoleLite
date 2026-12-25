@@ -23,8 +23,9 @@ internal sealed partial class MainForm
         }
     }
 
-    private void ConfigureTabs(TabControl strip)
+    private void ConfigureTabs(WorkspaceTabs strip)
     {
+        strip.RequestClose = page => ClosePage(page);
         strip.MouseUp += (_, e) =>
         {
             if (e.Button is not (MouseButtons.Middle or MouseButtons.Right)) return;
@@ -126,10 +127,7 @@ internal sealed partial class MainForm
     {
         private readonly MainForm main;
         private readonly Page page;
-        internal readonly TabControl Strip = new()
-        {
-            Dock = DockStyle.Fill, Padding = new Point(14, 6), ShowToolTips = true, HotTrack = true
-        };
+        internal readonly WorkspaceTabs Strip = new();
         internal readonly int Index;
 
         internal TabWindow(MainForm main, Page page, int index)
@@ -147,7 +145,7 @@ internal sealed partial class MainForm
             UpdateTitle(null, EventArgs.Empty);
             main.ConfigureTabs(Strip);
             var back = PageStyle.Button("移回主窗口", "将此选项卡放回主窗口", PageStyle.Blue);
-            var save = PageStyle.Button("保存", "保存查询  Ctrl+S", PageStyle.Green);
+            var save = PageStyle.Button("保存", "保存查询  Ctrl+S", PageStyle.Green, Glyph.Save);
             var saveFile = PageStyle.Button("另存为", "另存为 SQL 文件  Ctrl+Shift+S", PageStyle.Blue);
             var locate = PageStyle.Button("在导航窗格中显示", "在主窗口中定位当前对象", PageStyle.Blue);
             back.Click += (_, _) => main.MoveBack(page);

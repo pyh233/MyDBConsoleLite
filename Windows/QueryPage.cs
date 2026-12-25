@@ -9,12 +9,13 @@ internal sealed class QueryPage : UserControl
     private readonly DbSession session;
     private readonly string schema;
     private readonly CodeEditor editor = new() { Dock = DockStyle.Fill, AccessibleName = "SQL 编辑器" };
-    private readonly ToolStripButton run = PageStyle.Button("▶  运行", "运行选中 SQL 或全文  Ctrl+Enter", PageStyle.Green);
-    private readonly ToolStripButton stop = PageStyle.Button("■  停止", "取消当前查询  Esc", PageStyle.Red);
-    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新执行 SQL  Ctrl+F", PageStyle.Blue);
-    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV、JSON 或 SQL", PageStyle.Blue);
+    private readonly ToolStripButton run = PageStyle.Button("运行", "运行选中 SQL 或全文  Ctrl+Enter", PageStyle.Green, Glyph.Run);
+    private readonly ToolStripButton stop = PageStyle.Button("停止", "取消当前查询  Esc", PageStyle.Red, Glyph.Stop);
+    private readonly ToolStripButton find = PageStyle.Button("查找", "查找当前页，不重新执行 SQL  Ctrl+F", PageStyle.Blue, Glyph.Search);
+    private readonly ToolStripButton export = PageStyle.Button("导出", "导出当前结果集为 CSV、JSON 或 SQL", PageStyle.Blue, Glyph.Export);
     private readonly ToolStripComboBox limit = PageStyle.Picker(100, Limits.Select(n => $"{n:N0} 行").ToArray());
     private readonly ToolStripComboBox selector = PageStyle.Picker(110);
+    private readonly ToolStripLabel resultLabel = new("查询结果", Icons.Get(Glyph.Table)) { ForeColor = PageStyle.Ink };
     private readonly PageStyle.InfoLabel status = new() { ForeColor = PageStyle.Muted };
     private readonly ToolStripLabel position = new() { ForeColor = PageStyle.Muted, Alignment = ToolStripItemAlignment.Right };
     private readonly DataGridView grid = GridTools.Create();
@@ -79,8 +80,12 @@ internal sealed class QueryPage : UserControl
         if (session.Profile.ReadOnly) context += "  ·  只读";
         var connection = new PageStyle.InfoLabel
         {
-            Text = context, ToolTipText = context + "。同一连接的查询选项卡共享事务。", ForeColor = PageStyle.Tint(session.Profile, PageStyle.Muted)
+            Image = Icons.Get(Glyph.Database), Text = context, AutoToolTip = false,
+            ToolTipText = context + "。同一连接的查询选项卡共享事务。",
+            ForeColor = PageStyle.Tint(session.Profile, PageStyle.Muted)
         };
+        // Opening the inspector must not hide the target behind the overflow menu.
+        run.Overflow = stop.Overflow = connection.Overflow = ToolStripItemOverflow.Never;
         limit.SelectedIndex = 1;
         limit.Alignment = ToolStripItemAlignment.Right;
         limit.ToolTipText = "每个结果集最多显示的记录数";
@@ -98,9 +103,9 @@ internal sealed class QueryPage : UserControl
         };
         export.Alignment = ToolStripItemAlignment.Right;
 
-        var explain = PageStyle.Button("解释", "查看查询执行计划，不执行分析", PageStyle.Blue);
+        var explain = PageStyle.Button("解释", "查看查询执行计划，不执行分析", PageStyle.Blue, Glyph.Explain);
         explain.Click += async (_, _) => await RunAsync(true);
-        var format = PageStyle.Button("格式化", "排版选中的 SQL 或全文", PageStyle.Blue);
+        var format = PageStyle.Button("格式化", "排版选中的 SQL 或全文", PageStyle.Blue, Glyph.Format);
         format.Click += (_, _) =>
         {
             if (editor.IsComposing) return;
@@ -124,17 +129,18 @@ internal sealed class QueryPage : UserControl
         }
         var bar = PageStyle.Bar(run, stop, explain, format, new ToolStripSeparator(), limit, connection);
         find.Click += (_, _) => GridTools.FindOnPage(grid);
-        var resultsBar = PageStyle.Bar(selector, find, export, status);
+        find.Alignment = ToolStripItemAlignment.Right;
+        var resultsBar = PageStyle.Bar(resultLabel, selector, export, find, status);
         resultsBar.BackColor = PageStyle.Light;
         var split = new SplitContainer
         {
             Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(680, 500),
-            SplitterDistance = 215, SplitterWidth = 5, BackColor = PageStyle.Line,
+            SplitterDistance = 200, SplitterWidth = 4, BackColor = PageStyle.Line,
             TabStop = false
         };
         split.Panel1.BackColor = Color.White;
-        split.Panel1.Padding = new Padding(13, 11, 5, 5);
-        split.Panel1.Controls.Add(editor);
+        split.Panel1.Padding = new Padding(0, 12, 5, 5);
+        split.Panel1.Controls.AddRange([editor, editor.CreateGutter()]);
         split.Panel2.BackColor = Color.White;
         note.Controls.Add(message);
         split.Panel2.Controls.AddRange([grid, note, resultsBar]);
@@ -152,7 +158,7 @@ internal sealed class QueryPage : UserControl
         int line = editor.GetLineFromCharIndex(caret);
         int column = caret - Math.Max(0, editor.GetFirstCharIndexFromLine(line)) + 1;
         position.Text = $"行 {line + 1}，列 {column}";
-        run.Text = editor.SelectionLength > 0 ? "▶  运行选中" : "▶  运行";
+        run.Text = editor.SelectionLength > 0 ? "运行选中" : "运行";
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -184,12 +190,12 @@ internal sealed class QueryPage : UserControl
         if (explain)
         {
             try { sql = SqlTools.Explain(session.Profile.Kind, sql); }
-            catch (Exception e) { SetStatus(e.Message, PageStyle.Red); return; }
+            catch (Exception e) { ShowMessage(e.Message, "无法生成执行计划", true); return; }
         }
         var check = CodeEditor.Inspect(sql, session.Profile.Kind);
         if (!check.HasStatement)
         {
-            SetStatus("没有可运行的 SQL", PageStyle.Muted);
+            ShowMessage("请输入或选中 SQL 后再运行。", "没有可运行的 SQL");
             return;
         }
         if (check.NeedsConfirmation)
@@ -230,8 +236,8 @@ internal sealed class QueryPage : UserControl
             ResultsLoaded?.Invoke();
             if (IsDisposed || Disposing) return;
             for (int i = 0; i < results.Count; i++) selector.Items.Add($"结果 {i + 1} / {results.Count}");
-            selector.Enabled = results.Count > 1;
-            selector.Visible = true;
+            selector.Visible = results.Count > 1;
+            resultLabel.Visible = results.Count == 1;
             selector.SelectedIndex = 0;
         }
         catch (Exception error)
@@ -287,6 +293,7 @@ internal sealed class QueryPage : UserControl
         results = [];
         selector.Items.Clear();
         selector.Visible = false;
+        resultLabel.Visible = true;
         grid.DataSource = null;
         grid.Columns.Clear();
         grid.Visible = find.Enabled = export.Enabled = false;

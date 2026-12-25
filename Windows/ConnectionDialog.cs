@@ -64,6 +64,9 @@ internal sealed class ConnectionDialog : Form
         };
         var reset = new Button { Text = "清除", AutoSize = true };
         reset.Click += (_, _) => environment.Text = "";
+        foreach (var button in new[] { color, reset, choose, create, test }) PageStyle.StyleButton(button);
+        PageStyle.StyleButton(connect, primary: true);
+        kind.FlatStyle = environment.FlatStyle = FlatStyle.Flat;
         RefreshTint();
         host.Text = original.Host;
         port.Value = original.Port;
@@ -107,6 +110,7 @@ internal sealed class ConnectionDialog : Form
             Dock = DockStyle.Bottom, Height = 56, FlowDirection = FlowDirection.RightToLeft,
             Padding = new Padding(12, 8, 12, 6), BackColor = PageStyle.Light
         };
+        PageStyle.StyleButton(cancel);
         actions.Controls.AddRange([cancel, connect, test]);
         Controls.AddRange([fields, actions]);
         AcceptButton = connect;
@@ -231,6 +235,9 @@ internal sealed class ConnectionDialog : Form
         var field = new TextBox { Text = value, UseSystemPasswordChar = secret, Left = 16, Top = 16, Width = 358 };
         var ok = new Button { Text = "确定", Left = 208, Top = 58, AutoSize = true, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "取消", Left = 297, Top = 58, AutoSize = true, DialogResult = DialogResult.Cancel };
+        dialog.BackColor = Color.White;
+        PageStyle.StyleButton(ok, primary: true);
+        PageStyle.StyleButton(cancel);
         dialog.Controls.AddRange([field, ok, cancel]);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;

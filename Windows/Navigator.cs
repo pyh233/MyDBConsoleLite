@@ -5,6 +5,7 @@ internal sealed partial class MainForm
     private TreeNode Root(Guid id, string title)
     {
         var node = tree.Nodes.Add(id.ToString(), title);
+        ObjectTree.Decorate(node, Glyph.Offline);
         node.Tag = new Target(id);
         node.ToolTipText = id == Guid.Empty ? "内存中的 SQLite 示例，断开后重置" : "双击连接，右键管理";
         node.ForeColor = PageStyle.Muted;
@@ -154,11 +155,13 @@ internal sealed partial class MainForm
         {
             var schemas = await db.SchemasAsync(closing.Token);
             if (sessions.GetValueOrDefault(p.Id) != db || closing.IsCancellationRequested) return;
+            ObjectTree.Decorate(root, Glyph.Server);
             root.ForeColor = PageStyle.Tint(p, PageStyle.Green);
             ResetRoot(root, p.Id);
             foreach (string schema in schemas)
             {
                 var node = root.Nodes.Add(schema);
+                ObjectTree.Decorate(node, Glyph.Database);
                 node.Tag = new Target(p.Id, schema);
                 node.Nodes.Add("正在读取…");
             }
@@ -199,6 +202,7 @@ internal sealed partial class MainForm
             if (root.Nodes.Count == 0 && sessions.GetValueOrDefault(p.Id) == db)
             {
                 sessions.Remove(p.Id);
+                ObjectTree.Decorate(root, Glyph.Offline);
                 root.ForeColor = PageStyle.Tint(db.Profile, PageStyle.Muted);
                 await db.DisposeAsync();
             }
@@ -255,18 +259,25 @@ internal sealed partial class MainForm
                 var folder = node.Nodes.Add(label, label);
                 var group = schema with { Group = label };
                 folder.Tag = group;
-                folder.ForeColor = label == "表" ? PageStyle.Blue :
-                    label == "视图" ? Color.Teal : Color.SlateBlue;
+                ObjectTree.Decorate(folder, label switch
+                {
+                    "视图" => Glyph.Views, "查询" => Glyph.Queries, _ => Glyph.Folder
+                });
                 if (label == "查询")
                 {
                     foreach (var q in Saved(schema).Where(q => Matches(q.Name)))
-                        folder.Nodes.Add(q.Name).Tag = group with { Query = q.Name };
+                    {
+                        var item = folder.Nodes.Add(q.Name);
+                        ObjectTree.Decorate(item, Glyph.Query);
+                        item.Tag = group with { Query = q.Name };
+                    }
                 }
                 else
                 {
                     foreach (var obj in list.Where(o => o.IsView == (label == "视图") && (Matches(o.Name) || Matches(o.Comment))))
                     {
                         var item = folder.Nodes.Add(obj.Name);
+                        ObjectTree.Decorate(item, obj.IsView ? Glyph.View : Glyph.Table);
                         item.ToolTipText = obj.Comment.Length > 0 ? obj.Name + "\n" + obj.Comment : obj.Name;
                         item.Tag = group with { Object = obj };
                     }
@@ -312,6 +323,7 @@ internal sealed partial class MainForm
         foreach (var page in pages) RemovePage(page);
         sessions.Remove(t.Id);
         ResetRoot(root, t.Id);
+        ObjectTree.Decorate(root, Glyph.Offline);
         root.ForeColor = PageStyle.Tint(db.Profile, PageStyle.Muted);
         if (current?.Id == t.Id) FocusTarget(null);
         await db.DisposeAsync();

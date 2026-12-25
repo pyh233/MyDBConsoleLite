@@ -8,7 +8,7 @@ enum TableSQL {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return "" }
         let invalid = DBError("请输入单个 WHERE 条件，例如 id >= 10 AND name LIKE 'A%'。复杂查询请使用 SQL 标签页。")
-        guard !text.contains(";"), !text.utf8.contains(0) else { throw invalid }
+        guard !text.utf8.contains(0) else { throw invalid }
         let words = Set("AND OR NOT IS NULL TRUE FALSE LIKE ILIKE IN BETWEEN ESCAPE GLOB REGEXP".split(separator: " ").map(String.init))
         let functions = Set("LOWER UPPER TRIM LENGTH CHAR_LENGTH COALESCE DATE YEAR MONTH DAY ABS ROUND".split(separator: " ").map(String.init))
         let token = try NSRegularExpression(pattern: #"[A-Za-z_\p{L}][A-Za-z_0-9\p{L}]*|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|<=|>=|<>|!=|[=<>+*/%,()-]|\s+"#)
@@ -42,17 +42,26 @@ enum TableSQL {
         return " WHERE (" + parts.joined(separator: " ") + ")"
     }
 
-    static func cellFilter(_ field: Field, value: String?, excluding: Bool) -> String? {
+    static func cellFilter(_ field: Field, value: String?, excluding: Bool, sqliteType: Int32? = nil) -> String? {
         // This is editor input, not a SQL fragment. predicate() validates it and quotes
         // the resulting names and values for the actual destination dialect.
         let name = DBKind.sqlite.id(field.name)
-        guard !name.contains(";"), !name.contains("\0"), !name.contains(where: \.isNewline) else { return nil }
+        guard !name.contains("\0"), !name.contains(where: \.isNewline) else { return nil }
         guard let value else { return name + (excluding ? " IS NOT NULL" : " IS NULL") }
-        guard !field.binary, value.utf8.count <= 4096, !value.contains(";"), !value.contains("\0"),
+        guard !field.binary, sqliteType != SQLITE_BLOB, value.utf8.count <= 4096, !value.contains("\0"),
               !value.contains(where: \.isNewline), !value.contains("\u{FFFD}"), !value.hasSuffix(" bytes⟩") else { return nil }
         let numeric = ["INT","BIGINT","INTEGER","SMALLINT","TINYINT","MEDIUMINT","INT2","INT4","INT8"].contains(
             String(field.type.uppercased().prefix(while: { $0.isLetter || $0.isNumber })))
-        let operand = numeric && (Int64(value) != nil || UInt64(value) != nil) ? value : DBKind.sqlite.literal(value)
+        let operand: String
+        if sqliteType == SQLITE_FLOAT {
+            guard let decimal = Double(value), decimal.isFinite else { return nil }
+            operand = String(decimal)
+        } else if (sqliteType == SQLITE_INTEGER || (sqliteType == nil && numeric)) &&
+                    (Int64(value) != nil || UInt64(value) != nil) {
+            operand = value
+        } else {
+            operand = DBKind.sqlite.literal(value)
+        }
         return excluding ? "(\(name) <> \(operand) OR \(name) IS NULL)" : name + " = " + operand
     }
 
@@ -118,6 +127,48 @@ enum TableSQL {
             } else { values.append(k.literal(value)) }
         }
         return values.isEmpty ? nil : values
+    }
+
+    // Only re-read the selected keys on a write, never on a normal page load.
+    // Re-read rows may arrive in a different order from the sorted grid.
+    static func write(_ db: SQLConnection, _ kind: DBKind, _ table: Relation, fields: [Field],
+                      snapshot: QueryResult, selection: IndexSet, command: String) throws -> Int {
+        func apply() throws -> Int {
+            try verifyTarget(db, kind, table)
+            guard try Catalog.fields(db, kind, table) == fields else {
+                throw DBError("表结构已变更，请刷新后重试。")
+            }
+            if command.hasPrefix("INSERT INTO "), selection.isEmpty {
+                return try db.run(command, limit: 1).affected
+            }
+            let stale = DBError("选中的记录已变化或无法唯一定位，请先刷新再操作。")
+            guard let predicate = whereKeys(kind, fields, snapshot, selection) else { throw stale }
+            let columns = fields.map { kind.id($0.name) }.joined(separator: ", ")
+            let query = "SELECT " + columns + " FROM " + table.ref(kind) + predicate
+            let current = try db.run(query, limit: selection.count)
+            guard !current.truncated, current.rows.count == selection.count else { throw stale }
+            var positions = [[String]: Int]()
+            for i in selection {
+                guard let pk = key(kind, fields, snapshot, i),
+                      positions.updateValue(i, forKey: pk) == nil else { throw stale }
+            }
+            for i in current.rows.indices {
+                guard let pk = key(kind, fields, current, i), let previous = positions.removeValue(forKey: pk),
+                      kind != .sqlite || current.sqliteTypes[i] == snapshot.sqliteTypes[previous] else { throw stale }
+                for (old, new) in zip(snapshot.rows[previous], current.rows[i]) {
+                    switch (old, new) {
+                    case (nil, nil): break
+                    case let (a?, b?) where a.utf8.elementsEqual(b.utf8): break
+                    default: throw stale
+                    }
+                }
+            }
+            let affected = try db.run(command + predicate, limit: 1).affected
+            if kind == .sqlite && affected != selection.count { throw stale }
+            return affected
+        }
+        if let sqlite = db as? SQLiteConnection { return try sqlite.withGridSavepoint(apply) }
+        return try apply()
     }
 
     static func whereKeys(_ k: DBKind, _ fields: [Field], _ r: QueryResult, _ rows: IndexSet) -> String? {
@@ -276,7 +327,8 @@ extension Page {
                   self.result.rows[row].indices.contains(col) else { return }
             let field = self.fields[col], value = self.result.rows[row][col], original = self.session
             for exclude in [false, true] {
-                guard let condition = TableSQL.cellFilter(field, value: value, excluding: exclude) else { continue }
+                guard let condition = TableSQL.cellFilter(field, value: value, excluding: exclude,
+                                                           sqliteType: self.result.sqliteType(row, col)) else { continue }
                 let label = exclude ? "追加排除条件" : "追加匹配条件"
                 menu.option(label + " · " + field.name, "line.3.horizontal.decrease.circle") { [weak self] in
                     guard let self, self.mode.selectedSegment == 0, self.job == nil, self.session === original,
@@ -457,16 +509,21 @@ extension Page {
 
     @MainActor private func editRecord(_ row: Int, _ column: Int) {
         guard job == nil, writableTable, let table, fields.indices.contains(column),
-              let predicate = TableSQL.whereKeys(kind, fields, result, IndexSet(integer: row)) else {
+              TableSQL.key(kind, fields, result, row) != nil else {
             warn("需要完整的主键值才能修改记录。")
             return
         }
-        let field = fields[column], old = result.rows[row][column], original = session
+        guard fields[column].binary || result.sqliteType(row, column) != SQLITE_BLOB else {
+            warn("该单元格实际存储的是二进制数据，请在 SQL 编辑器中修改。")
+            return
+        }
+        let field = fields[column], old = result.rows[row][column], original = session, snapshot = result
         RecordDialog.edit(field, value: old) { [weak self] value in
             guard let self, self.session === original, old != value else { return }
             if field.pk && !ask("修改主键？", "表「\(table.name)」的主键字段「\(field.name)」将被修改。", accept: "修改", destructive: true) { return }
             let k = self.kind
-            self.writeRecord("UPDATE " + table.ref(k) + " SET " + k.id(field.name) + " = " + k.literal(value) + predicate)
+            self.writeRecord("UPDATE " + table.ref(k) + " SET " + k.id(field.name) + " = " + k.literal(value),
+                             snapshot: snapshot, selection: IndexSet(integer: row))
         }
     }
 
@@ -476,6 +533,10 @@ extension Page {
         if copying {
             guard !result.truncated, grid.selectedRows.count == 1, let index = grid.selectedRows.first,
                   result.rows.indices.contains(index), result.columns == fields.map(\.name) else { return }
+            guard !fields.indices.contains(where: { !fields[$0].binary && result.sqliteType(index, $0) == SQLITE_BLOB }) else {
+                warn("记录包含动态存储的二进制数据，请在 SQL 编辑器中复制。")
+                return
+            }
             original = result.rows[index]
         }
         let target = session
@@ -496,27 +557,23 @@ extension Page {
 
     private func deleteRecords() {
         let selected = grid.selectedRows
-        guard job == nil, writableTable, let table, let predicate = TableSQL.whereKeys(kind, fields, result, selected) else { return }
+        guard job == nil, writableTable, let table, !selected.isEmpty,
+              selected.allSatisfy({ TableSQL.key(kind, fields, result, $0) != nil }) else { return }
+        let snapshot = result
         guard ask("删除选中的 \(selected.count) 条记录？",
                   "\(session.profile.location(table.schema)) / \(table.name)\n将按主键删除，操作可能无法撤销。",
                   accept: "删除", destructive: true) else { return }
-        writeRecord("DELETE FROM " + table.ref(kind) + predicate,
+        writeRecord("DELETE FROM " + table.ref(kind), snapshot: snapshot, selection: selected,
                     previous: selected.count == result.rows.count && !((surface?.more) ?? false))
     }
 
-    private func writeRecord(_ sql: String, previous: Bool = false) {
+    private func writeRecord(_ sql: String, snapshot: QueryResult = QueryResult(), selection: IndexSet = [], previous: Bool = false) {
         guard job == nil, writableTable, let table else { return }
         if session.profile.environment == "正式", !sql.hasPrefix("DELETE "),
            !ask("确认写入正式环境？", session.profile.location(table.schema) + " / " + table.name, accept: "确认写入", destructive: true) { return }
-        let k = kind, expected = fields, s = session
+        let k = kind, expected = fields
         work({ db -> Int in
-            try TableSQL.verifyTarget(db,k,table)
-            let current = try Catalog.fields(db, k, table)
-            guard current.count == expected.count && zip(current, expected).allSatisfy({
-                $0.name == $1.name && $0.type == $1.type && $0.pk == $1.pk && $0.generated == $1.generated
-            }) else { throw DBError("表结构已变更，请刷新后重试。") }
-            try s.ensureRunning()
-            return try db.run(sql, limit: 1).affected
+            try TableSQL.write(db, k, table, fields: expected, snapshot: snapshot, selection: selection, command: sql)
         }) { [weak self] affected in
             guard let self else { return }
             if affected == 0 { warn("未修改任何记录，数据可能已发生变化。") }

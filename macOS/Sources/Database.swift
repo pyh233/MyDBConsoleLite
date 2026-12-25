@@ -15,6 +15,11 @@ struct QueryResult {
     var message = ""
     // SQLite allows an integer and its string representation to be distinct keys.
     var sqliteTypes: [[UInt8]] = []
+    func sqliteType(_ row: Int, _ column: Int) -> Int32? {
+        guard sqliteTypes.indices.contains(row), sqliteTypes[row].indices.contains(column) else { return nil }
+        return Int32(sqliteTypes[row][column])
+    }
+    // Estimated while decoding, so switching tabs never scans every cell.
     // Estimated while decoding, so switching tabs never scans every cell.
     var estimatedBytes = 0
 }
@@ -38,7 +43,8 @@ enum DBKind: String, Codable, CaseIterable {
     func literal(_ value: String?) -> String {
         guard let value else { return "NULL" }
         if self == .mysql && (value.contains("'") || value.contains("\\") || value.contains("\0")) {
-            return "CONVERT(X'" + Data(value.utf8).hex + "' USING utf8mb4)"
+            // Keep literal coercibility so comparisons use the column's collation.
+            return "_utf8mb4 X'" + Data(value.utf8).hex + "'"
         }
         if self == .sqlite && value.contains("\0") { return "CAST(X'\(Data(value.utf8).hex)' AS TEXT)" }
         if self == .sqlServer && value.utf8.contains(0) {
@@ -101,6 +107,24 @@ final class SQLiteConnection: SQLConnection {
         if let db { sqlite3_close_v2(db); self.db = nil }
     }
     deinit { close() }
+    // Keep a grid write and its stale-row check in one SQLite transaction.
+    // A nested savepoint leaves transactions opened in the SQL editor alone.
+    func withGridSavepoint(_ write: () throws -> Int) throws -> Int {
+        try checkCancellation?()
+        guard let db else { throw error() }
+        let name = "grid_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        guard sqlite3_exec(db, "SAVEPOINT " + name, nil, nil, nil) == SQLITE_OK else { throw error() }
+        do {
+            let affected = try write()
+            try checkCancellation?()
+            guard sqlite3_exec(db, "RELEASE " + name, nil, nil, nil) == SQLITE_OK else { throw error() }
+            return affected
+        } catch {
+            // Cleanup must run even if the session has been cancelled.
+            sqlite3_exec(db, "ROLLBACK TO " + name + "; RELEASE " + name, nil, nil, nil)
+            throw error
+        }
+    }
     func run(_ sql: String, limit: Int) throws -> QueryResult {
         try checkCancellation?()
         guard let db else { throw error() }
@@ -140,7 +164,10 @@ final class SQLiteConnection: SQLConnection {
             let row = (0..<n).map { i -> String? in
                 let t = sqlite3_column_type(st, i)
                 if t == SQLITE_NULL { return nil }
-                let count = Int(sqlite3_column_bytes(st, i))
+                // SQLite's default text formatting can round a REAL before
+                // export or filtering. Preserve a round-trippable decimal.
+                let real = t == SQLITE_FLOAT ? String(sqlite3_column_double(st, i)) : nil
+                let count = real?.utf8.count ?? Int(sqlite3_column_bytes(st, i))
                 let cost = t == SQLITE_BLOB ? 2 + count * 2 : count
                 if count > QueryResult.fieldLimit || bytes + cost > QueryResult.byteLimit {
                     r.truncated = true
@@ -150,9 +177,14 @@ final class SQLiteConnection: SQLConnection {
                     return placeholder
                 }
                 bytes += cost
+                if let real { return real }
                 if t == SQLITE_BLOB { return "0x" + (sqlite3_column_blob(st, i).map { Data(bytes: $0, count: count).hex } ?? "") }
                 guard let p = sqlite3_column_text(st, i) else { return "" }
-                return String(decoding: UnsafeBufferPointer(start: p, count: count), as: UTF8.self)
+                let text = UnsafeBufferPointer(start: p, count: count)
+                if let value = String(bytes: text, encoding: .utf8) { return value }
+                r.truncated = true
+                r.message = "包含无法按 UTF-8 读取的文本，已限制操作"
+                return String(decoding: text, as: UTF8.self)
             }
             r.rows.append(row)
         }
@@ -310,7 +342,7 @@ enum Catalog {
         let sql: String
         switch k {
         case .sqlite:
-            sql = "SELECT name,type,NULL FROM main.sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY 1"
+            sql = "SELECT name,type,NULL FROM main.sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' ORDER BY 1"
         case .mysql:
             sql = """
             SELECT t.TABLE_NAME, t.TABLE_TYPE, t.TABLE_COMMENT, t.TABLE_ROWS, t.DATA_LENGTH,

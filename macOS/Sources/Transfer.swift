@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 enum Transfer {
     private static let formulaPrefixes = CharacterSet(charactersIn: "=+-@＝＋－＠")
@@ -201,6 +202,7 @@ enum Transfer {
     }
 
     static func inserts(_ r: QueryResult, table: Relation, kind k: DBKind) throws -> [String] {
+        guard !r.truncated else { throw DBError("数据不完整，不能导出 INSERT 语句。") }
         try validate(r.columns)
         let target = table.ref(k)
         guard !target.contains("\0") else { throw DBError("表名不能包含空字符。") }
@@ -210,7 +212,29 @@ enum Transfer {
             if k == .postgres && row.contains(where: { $0?.contains("\0") == true }) {
                 throw DBError("第 \(index + 1) 条数据包含 PostgreSQL 文本不支持的空字符。")
             }
-            return prefix + row.map(k.literal).joined(separator: ", ") + ");"
+            let values = try row.enumerated().map { column, value -> String in
+                guard k == .sqlite else { return k.literal(value) }
+                // SQLite may store 1, '1', and X'31' as three distinct keys
+                // even in a single column. The declared column type is not enough.
+                var error: DBError { DBError("无法完整还原第 \(index + 1) 行、第 \(column + 1) 列的 SQLite 类型。") }
+                guard let type = r.sqliteType(index, column) else { throw error }
+                switch type {
+                case SQLITE_NULL: return "NULL"
+                case SQLITE_TEXT: return k.literal(value)
+                case SQLITE_INTEGER:
+                    guard let value, let number = Int64(value) else { throw error }
+                    return String(number)
+                case SQLITE_FLOAT:
+                    guard let value, let number = Double(value), number.isFinite else { throw error }
+                    return String(number)
+                case SQLITE_BLOB:
+                    guard let value, value.hasPrefix("0x"), value.utf8.count.isMultiple(of: 2),
+                          value.dropFirst(2).allSatisfy(\.isHexDigit) else { throw error }
+                    return "X'" + value.dropFirst(2) + "'"
+                default: throw error
+                }
+            }
+            return prefix + values.joined(separator: ", ") + ");"
         }
     }
 }

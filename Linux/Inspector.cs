@@ -49,8 +49,8 @@ internal sealed class Inspector : UserControl
     public async void Reload()
     {
         _ = current?.CancelAsync();
-        info.Classes.Set("accent", !showDdl);
-        ddl.Classes.Set("accent", showDdl);
+        PageUi.Select(info, !showDdl);
+        PageUi.Select(ddl, showDdl);
         info.IsEnabled = ddl.IsEnabled = refresh.IsEnabled = db != null && obj != null;
         if (db == null || obj == null)
         {

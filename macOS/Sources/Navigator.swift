@@ -278,11 +278,15 @@ extension Console:NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldD
         guard closePages(closing) else { return false }
         r.afterFavoriteLoad = nil
         for child in r.children { child.afterFavoriteLoad = nil; child.afterLoad.removeAll() }
+        let next = selected.flatMap { $0.profile.id != r.profile.id ? $0 : nil }
+            ?? mainPage.flatMap { schemaNode($0.session.profile.id, $0.schema) ?? root($0.session.profile.id) }
         let disconnected = sessions.removeValue(forKey:r.profile.id)
         disconnected?.close()
         if let disconnected { forgetInspector(disconnected) }
         tree.collapseItem(r); r.ready = false; r.loading = false; r.children = []
-        tree.reloadItem(r,reloadChildren:true); selected = r
+        tree.reloadItem(r,reloadChildren:true)
+        // New Query must not reopen a disconnected background server.
+        selected = next ?? r
         return true
     }
     func load(_ n:Node,force:Bool = false,after:(()->Void)? = nil) {

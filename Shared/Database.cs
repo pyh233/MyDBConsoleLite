@@ -11,11 +11,14 @@ using NativeSqlite = SQLitePCL.raw;
 namespace MyDBConsoleLite;
 
 internal sealed record DbObject(string Schema, string Name, bool IsView, string Comment);
+internal enum SqliteStorage : byte { Text, Integer, Real, Blob }
 internal sealed record DbResult(DataTable Data, string Message, bool Truncated = false);
 
 internal sealed partial class DbSession : IAsyncDisposable
 {
     private readonly DbConnection connection;
+    // A page can outlive its connection. Keep a small identity token, not the session.
+    private readonly object pageOwner = new();
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private bool disposed;
@@ -287,6 +290,7 @@ internal sealed partial class DbSession : IAsyncDisposable
                 results = await ReadAsync(query + " LIMIT @take OFFSET @skip", limit, true, token,
                     ("@take", take), ("@skip", skip));
             results[0].Data.ExtendedProperties["Source"] = obj;
+            results[0].Data.ExtendedProperties["PageOwner"] = pageOwner;
             return results[0];
         }, ct);
 
@@ -300,6 +304,44 @@ internal sealed partial class DbSession : IAsyncDisposable
     public static bool RowOmitted(DataRow row) => row.Table.ExtendedProperties["Omitted"] is true &&
         (row.Table.ExtendedProperties["PartialRows"] is not PartialRows partial ||
          partial.Source != row.Table || partial.Rows.Contains(row));
+
+    // The grid displays strings, but SQLite distinguishes 1, '1', and X'31'.
+    // Two bits per row, allocated only for columns containing non-text values.
+    // NULL is already represented by DBNull.
+    private static void MarkStorage(DataColumn column, int index, SqliteStorage kind, ref int remaining)
+    {
+        int slot = index >> 2;
+        var properties = column.ExtendedProperties;
+        var map = properties["SqliteStorage"] as byte[] ?? [];
+        if (slot >= map.Length)
+        {
+            int capacity = Math.Max(16, (slot + 1) * 2);
+            remaining -= capacity - map.Length;
+            Array.Resize(ref map, capacity);
+            properties["SqliteStorage"] = map;
+        }
+        map[slot] |= (byte)((byte)kind << ((index & 3) * 2));
+    }
+
+    internal static SqliteStorage StorageAt(DataColumn column, int index)
+    {
+        // Drivers without per-cell storage metadata mark the entire column instead.
+        if (column.ExtendedProperties["SqliteStorage"] is not byte[] map)
+            return column.ExtendedProperties["Binary"] is true ? SqliteStorage.Blob : SqliteStorage.Text;
+        return index >= 0 && (index >> 2) < map.Length
+            ? (SqliteStorage)((map[index >> 2] >> ((index & 3) * 2)) & 3)
+            : SqliteStorage.Text;
+    }
+
+    internal static bool BinaryCell(DataColumn column, int rowIndex)
+        => StorageAt(column, rowIndex) == SqliteStorage.Blob;
+
+    internal static object SqliteValue(SqliteStorage storage, string text) => storage switch
+    {
+        SqliteStorage.Integer => long.Parse(text, CultureInfo.InvariantCulture),
+        SqliteStorage.Real => double.Parse(text, CultureInfo.InvariantCulture),
+        _ => text
+    };
 
     private static DataTable? ReadColumns(DbDataReader reader, ref int remaining, CancellationToken ct)
     {
@@ -400,8 +442,14 @@ internal sealed partial class DbSession : IAsyncDisposable
                 for (int i = 0; i < values.Length; i++)
                 {
                     if (reader.IsDBNull(i)) { values[i] = DBNull.Value; remaining -= ResultMemory.NullCost; continue; }
-                    if (reader.GetFieldType(i) == typeof(byte[]))
-                        table.Columns[i].ExtendedProperties["Binary"] = true;
+                    Type type = reader.GetFieldType(i);
+                    if (type == typeof(byte[])) table.Columns[i].ExtendedProperties["Binary"] = true;
+                    if (reader is SqliteDataReader && type != typeof(string))
+                    {
+                        var storage = type == typeof(long) ? SqliteStorage.Integer :
+                            type == typeof(double) ? SqliteStorage.Real : SqliteStorage.Blob;
+                        MarkStorage(table.Columns[i], table.Rows.Count, storage, ref remaining);
+                    }
                     int maxChars = page ? Math.Clamp(rowBudget / 2, 128, MaxFieldLength) : MaxFieldLength;
                     var text = FieldText(reader, i, maxChars, ref partial);
                     if (!page && text.Length * 2 > remaining) { remaining = 0; more = true; break; }

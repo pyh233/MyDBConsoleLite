@@ -3,11 +3,11 @@ import AppKit
 // Resolve simple FROM/JOIN sources only. Never enumerate unrelated schemas
 // or treat text typed into the editor as a trusted database identifier.
 enum SQLCompletion {
-    static func targets(_ sql: String, schema: String, qualifier: String?, known: [Relation]) -> [Relation] {
+    static func targets(_ sql: String, schema: String, qualifier: String?, known: [Relation], dialect: DBKind? = nil) -> [Relation] {
         guard !known.isEmpty, sql.utf8.count <= 65536 else { return [] }
         let raw = sql as NSString
         var tokens = [SQLToken]()
-        lexSQL(sql) { if $0.kind != .comment { tokens.append($0) } }
+        lexSQL(sql, dialect: dialect) { if $0.kind != .comment { tokens.append($0) } }
         func identifier(_ i: Int) -> String? {
             guard tokens.indices.contains(i) else { return nil }
             let t = tokens[i]
@@ -18,8 +18,10 @@ enum SQLCompletion {
             return String(value.dropFirst().dropLast()).replacingOccurrences(of: String(repeating:end,count:2),with:String(end))
         }
         var names = [String]()
+        var hasSource = false
         let stop: Set<String> = ["ON","WHERE","JOIN","LEFT","RIGHT","INNER","OUTER","FULL","CROSS","ORDER","GROUP","OFFSET","LIMIT","UNION","SET","USING","HAVING"]
         for i in tokens.indices where ["FROM","JOIN","UPDATE"].contains(tokens[i].word) {
+            hasSource = true
             var n = i+1
             guard var name = identifier(n) else { continue }
             if n+1 < tokens.count, tokens[n+1].word == "." {
@@ -35,7 +37,8 @@ enum SQLCompletion {
             if !names.contains(name) { names.append(name) }
             if names.count == 4 { break }
         }
-        if let qualifier, names.isEmpty { names = [qualifier] }
+        // A qualified source in another schema must not fall back to a local namesake.
+        if let qualifier, !hasSource { names = [qualifier] }
         return names.compactMap { name in
             known.first { $0.schema == schema && $0.name == name }
         }
@@ -47,7 +50,7 @@ extension Page {
         cancelFields()
         guard app.fieldCompletion, job == nil, let node = app.schemaNode(session.profile.id, schema),
               node.ready else { reply([]); return }
-        let sources = SQLCompletion.targets(statement, schema: schema, qualifier: qualifier, known: node.relations)
+        let sources = SQLCompletion.targets(statement, schema: schema, qualifier: qualifier, known: node.relations, dialect: session.profile.kind)
         var fields = [String](), missing = [Relation]()
         for source in sources {
             if let loaded = app.pages.first(where: { $0.session === session && $0.table == source && !$0.fields.isEmpty }) {

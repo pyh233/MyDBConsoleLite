@@ -18,6 +18,11 @@ internal sealed class App : Application
     public override void Initialize()
     {
         RequestedThemeVariant = ThemeVariant.Light;
+        Resources["ButtonBackgroundDisabled"] = Brushes.Transparent;
+        Resources["ButtonBorderBrushDisabled"] = Brushes.Transparent;
+        Resources["ButtonBackgroundPointerOver"] = Brush.Parse("#E4EDF9");
+        Resources["ButtonBackgroundPressed"] = Brush.Parse("#D4E6FC");
+        Resources["ButtonForegroundDisabled"] = Brush.Parse("#8996AA");
         Styles.Add(new FluentTheme { DensityStyle = DensityStyle.Compact });
         Styles.Add(new StyleInclude(null as Uri)
         {

@@ -29,8 +29,8 @@ internal sealed class TableDesigner : Form
         name.ReadOnly = !creating;
         comment.Text = design.Comment;
 
-        var add = PageStyle.Button("＋ 添加字段", "在末尾添加字段", PageStyle.Green);
-        var remove = PageStyle.Button("移除字段", "移除当前字段，已有字段将生成 DROP COLUMN", PageStyle.Red);
+        var add = PageStyle.Button("添加字段", "在末尾添加字段", PageStyle.Green, Glyph.Add);
+        var remove = PageStyle.Button("移除字段", "移除当前字段，已有字段将生成 DROP COLUMN", PageStyle.Red, Glyph.Delete);
         add.Click += (_, _) =>
         {
             var row = Add(new DesignField { Type = kind switch { DbKind.SQLite => "TEXT", DbKind.SqlServer => "NVARCHAR(255)", _ => "VARCHAR(255)" } });
@@ -91,7 +91,6 @@ internal sealed class TableDesigner : Form
             option.CheckOnClick = true;
             option.CheckedChanged += (_, _) =>
             {
-                option.ForeColor = option.Checked ? Color.White : PageStyle.Blue;
                 if (sqlite) design.Strict = option.Checked;
                 else design.Unlogged = option.Checked;
             };
