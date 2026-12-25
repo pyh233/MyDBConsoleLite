@@ -36,6 +36,8 @@ with TemporaryDirectory(dir=".build", prefix="win-package.") as folder:
     portable = stage / f"{name}.zip"
     dirs = set()
     install, uninstall = [], []
+    # Allow room for the full relative filename and the terminating NUL in NSIS.
+    max_dir = 247
     current = None
     with ZipFile(portable, "w", ZIP_DEFLATED) as archive:
         for file in sorted(source.rglob("*")):
@@ -45,6 +47,9 @@ with TemporaryDirectory(dir=".build", prefix="win-package.") as folder:
             if not file.is_file() or file.suffix.lower() == ".pdb" or file.name == ".DS_Store":
                 continue
             dest = PureWindowsPath("$INSTDIR", *path.parts)
+            relative = dest.relative_to("$INSTDIR")
+            max_dir = min(max_dir, 258 - len(str(relative).encode("utf-16-le")) // 2,
+                          246 - len(str(relative.parent).encode("utf-16-le")) // 2)
             if current != dest.parent:
                 current = dest.parent
                 install.append(f'SetOutPath "{current}"')
@@ -59,7 +64,7 @@ with TemporaryDirectory(dir=".build", prefix="win-package.") as folder:
     for action, lines in (("install", install), ("uninstall", uninstall), ("folders", folders)):
         (stage / f"{action}.nsh").write_text("\n".join(lines) + "\n", encoding="utf-8")
     options = ["NOCD", "WX", "INPUTCHARSET", "UTF8", f"DVERSION={version}",
-               f"DARCH={arch}", f"DOUTPUT={setup}"]
+               f"DARCH={arch}", f"DOUTPUT={setup}", f"DMAX_DIR={max_dir}"]
     # NSIS on Windows rejects mixed separators in !include arguments.
     for name in ("folders", "install", "uninstall"):
         options.append(f"D{name.upper()}_SCRIPT={stage / (name + '.nsh')}")

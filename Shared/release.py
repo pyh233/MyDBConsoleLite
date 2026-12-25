@@ -106,7 +106,14 @@ def publish(assets):
     assets[checksums.name] = digest(checksums)
     notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
              f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
-    if version == "0.5.1":
+    if version == "0.5.2":
+        notes = ("本版更新 Windows x64 和 x86 安装向导。macOS、Linux 同步版本号。\n\n"
+                 "- 首次安装可选择其他盘符上的新目录或空目录，并可选择是否创建桌面快捷方式。\n"
+                 "- 直接运行同架构安装包可原地升级。要更换目录，请先卸载并保留配置，再重新安装。\n"
+                 "- 开始菜单的 MyDBConsole Lite 文件夹新增卸载入口，系统的应用列表也可卸载。\n"
+                 "- 默认保留个人配置。勾选清除并再次确认后，会删除当前用户所有 Windows 版本共用的连接、"
+                 "已保存密码、查询和收藏。数据库文件及另存的 SQL 文件会保留。\n\n" + notes)
+    elif version == "0.5.1":
         notes = ("本版更新 Windows 和 Linux 界面，并修复三平台日常查询、编辑与导出中的问题。\n\n"
                  "- Windows 新增分组工具栏、导航图标和标签页关闭按钮，调整编辑器、行号与结果表格。\n"
                  "- Linux 优化工具栏、导航与窄窗口布局，结果列宽随窗口调整，手动调整后保留到下次加载。\n"
