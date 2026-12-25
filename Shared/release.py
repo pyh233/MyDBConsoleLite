@@ -107,7 +107,8 @@ def publish(assets):
     notes = (f"三平台安装包和使用说明见附件 README.md。下载后可用 SHA256SUMS.txt 或 GitHub 构建证明核验。"
              f"\n\nmacOS {os.environ['MAC_STATUS']}。Windows {os.environ['WINDOWS_STATUS']}。")
     if version == "0.5.2":
-        notes = ("本版更新 Windows x64 和 x86 安装向导。macOS、Linux 同步版本号。\n\n"
+        notes = ("本版修复 Windows 右键菜单异常并更新 x64 和 x86 安装向导。macOS、Linux 同步版本号。\n\n"
+                 "- 修复右键断开连接、关闭其他选项卡和按单元格筛选时，菜单被提前释放导致的异常。\n"
                  "- 首次安装可选择其他盘符上的新目录或空目录，并可选择是否创建桌面快捷方式。\n"
                  "- 直接运行同架构安装包可原地升级。要更换目录，请先卸载并保留配置，再重新安装。\n"
                  "- 开始菜单的 MyDBConsole Lite 文件夹新增卸载入口，系统的应用列表也可卸载。\n"

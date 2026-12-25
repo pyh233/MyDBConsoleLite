@@ -29,6 +29,19 @@ internal static class PageStyle
         return p.Environment switch { "正式" => Red, "测试" => Color.FromArgb(172, 99, 8), "开发" => Green, _ => Blue };
     }
 
+    internal static ContextMenuStrip PopupMenu()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Closed += (_, _) =>
+        {
+            // WinForms still needs the handle after Closed and dispatches the item's
+            // Click next. Queue disposal on the menu itself: the tab may be gone.
+            if (menu.IsHandleCreated && !menu.IsDisposed && !menu.Disposing)
+                menu.BeginInvoke(new Action(menu.Dispose));
+        };
+        return menu;
+    }
+
     internal static ToolStrip Bar(params ToolStripItem[] items) => new(items)
     {
         Dock = DockStyle.Top,

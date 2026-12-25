@@ -50,8 +50,7 @@ internal sealed partial class MainForm
 
     private void TabMenu(TabControl strip, Page page, Point point)
     {
-        var menu = new ContextMenuStrip();
-        menu.Closed += (_, _) => menu.Dispose();
+        var menu = PageStyle.PopupMenu();
         void Item(string title, Action run, bool enabled = true, string? hint = null)
         {
             var item = menu.Items.Add(title, null, (_, _) =>

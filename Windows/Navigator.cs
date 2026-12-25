@@ -53,12 +53,11 @@ internal sealed partial class MainForm
 
     private void Context(TreeNode node, Target t, Point point)
     {
-        var menu = new ContextMenuStrip();
-        menu.Closed += (_, _) => menu.Dispose();
+        if (node.Level == 0 && opening.Contains(t.Id)) return;
+        var menu = PageStyle.PopupMenu();
         void Item(string label, Action handler) => menu.Items.Add(label, null, (_, _) => handler());
         if (node.Level == 0)
         {
-            if (opening.Contains(t.Id)) { menu.Dispose(); return; }
             var entry = store.Entries.FirstOrDefault(x => x.Profile.Id == t.Id);
             if (sessions.ContainsKey(t.Id))
             {

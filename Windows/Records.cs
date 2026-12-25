@@ -65,8 +65,7 @@ internal sealed partial class TablePage
     {
         if (SelectedRow is not { } row || grid.CurrentCell?.OwningColumn is not { } column ||
             row.Table.Columns[column.DataPropertyName] is not { } field) return;
-        var menu = new ContextMenuStrip();
-        menu.Closed += (_, _) => menu.Dispose();
+        var menu = PageStyle.PopupMenu();
         menu.Items.Add("追加匹配条件", null, (_, _) => Append(false));
         menu.Items.Add("追加排除条件", null, (_, _) => Append(true));
         menu.Show(grid, location);
